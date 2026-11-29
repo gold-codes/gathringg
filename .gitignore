@@ -11,3 +11,12 @@ screenshots/
 .env
 .env.*
 !.env.example
+
+# Internal design, recovery, and temporary materials
+/design/
+/artifacts/
+/docs/private/
+/tmp/
+*.private
+*.private.*
+
