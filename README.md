@@ -2,28 +2,34 @@
 
 A local front desk prototype for registration and queue management. This is an initial implementation, not production-ready and not suitable for real patient or other sensitive records.
 
-## Run on Windows
+## Setup and run
 
-Install Python 3.10 or later, then in this directory:
+The reproducible development setup targets CPython 3.14 and Node.js 24. It was tested on Windows with Python 3.14.9 and Node 24.19.0; the Linux workflow is provided but has not yet been run. Other versions are not verified. Node is only needed for the JavaScript tests. No npm packages are required.
+
+From the project directory on Windows (PowerShell):
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m pip install -r requirements-lock.txt
 .venv\Scripts\python -m gathringg
 ```
+
+On Linux or macOS, use `python3.14 -m venv .venv` and `.venv/bin/python` instead of `.venv\Scripts\python`. The lock includes development dependencies and pins transitive versions for Python 3.14; it is not a hash-verified lock. `requirements.txt` and `requirements-dev.txt` declare the version ranges. To refresh the lock after editing them, install uv and run `uv pip compile requirements-dev.txt --universal --python-version 3.14 --output-file requirements-lock.txt`, then rerun both test suites and the startup check.
 
 Enter a strong passphrase at the prompt. Open http://localhost:8000 for the host interface and http://localhost:8001 for the separate visitor interface. By default both listeners are loopback-only. The visitor interface shares session state but does not expose host login or administration routes. The host interface also retains its visitor tab.
 
 The passphrase is not saved; the same one is needed on restart. Losing it makes existing encrypted data inaccessible. Use `--database PATH` to change the database file, `--port NUMBER` to change the host port, and `--visitor-port NUMBER` to change the visitor port. Ports must be distinct and between 1 and 65535. Dependencies must be installed beforehand; no internet is needed to run the application afterward. No CDN is used.
 
-For development tests:
+For development tests and a disposable loopback startup check:
 
 ```powershell
-.venv\Scripts\python -m pip install -r requirements-dev.txt
+.venv\Scripts\python -m pip check
 .venv\Scripts\python -m pytest -q
+node --test tests/*.test.js
+.venv\Scripts\python tools/smoke_startup.py
 ```
 
-By default, pytest collects application tests from `tests/` only; run private experiments separately by specifying their paths.
+Use `.venv/bin/python` on Linux or macOS. The smoke check runs the CLI entry point with a temporary database and fictional passphrase, probes both loopback listeners, and stops it. It substitutes stdin for the interactive passphrase prompt, so it does not test terminal password entry. By default, pytest collects application tests from `tests/` only; run private experiments separately by specifying their paths.
 
 ## Current features
 
