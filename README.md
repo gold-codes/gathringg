@@ -23,6 +23,8 @@ For development tests:
 .venv\Scripts\python -m pytest -q
 ```
 
+By default, pytest collects application tests from `tests/` only; run private experiments separately by specifying their paths.
+
 ## Current features
 
 Create one session at a time, choose one of six starting templates, edit and reorder form fields, select retention, register a visitor, display an opaque ticket and QR code, and manage waiting/called/completed queue statuses. The templates provide editable starter fields, not specialised workflows. A session can be paused or ended. Ticket QR codes contain a URL and random bearer token, not form answers. Ticket holders can check status and queue position. The visible ticket page and host dashboard poll for updates every five seconds; dashboard polling pauses while a queue control has focus. Manual refresh is also available.

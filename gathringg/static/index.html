@@ -1,1 +1,41 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gathringg</title><link rel="stylesheet" href="/static/style.css"></head><body><header><div class="brand"><span class="mark">g</span> gathringg <small>LOCAL FRONT DESK</small></div><nav><button id="visitorTab">Visitor</button><button id="hostTab">Host dashboard</button></nav></header><main><div id="notice" role="status"></div><section id="visitor"><div class="eyebrow">WELCOME</div><h1 id="sessionTitle">Your visit starts here.</h1><p class="muted">A simple way to register and keep your place.</p><div class="card" id="visitorCard">No active session.</div></section><section id="host" hidden><div class="eyebrow">YOUR FRONT DESK</div><h1>Welcome, host.</h1><button id="logout" hidden>Sign out</button><p class="muted">Set up your session and manage the queue in one place.</p><div id="hostContent"></div></section></main><footer>Gathringg runs locally. Keep this device secure.</footer><script src="/static/app.js" defer></script></body></html>
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Gathringg</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="mark">g</span> gathringg <small>LOCAL FRONT DESK</small>
+      </div>
+      <nav>
+        <button id="visitorTab">Visitor</button
+        ><button id="hostTab">Host dashboard</button>
+      </nav>
+    </header>
+    <main>
+      <div id="notice" role="status"></div>
+      <section id="visitor">
+        <div class="eyebrow">WELCOME</div>
+        <h1 id="sessionTitle">Your visit starts here.</h1>
+        <p class="muted">A simple way to register and keep your place.</p>
+        <div class="card" id="visitorCard">No active session.</div>
+      </section>
+      <section id="host" hidden>
+        <div class="eyebrow">YOUR FRONT DESK</div>
+        <h1>Welcome, host.</h1>
+        <button id="logout" hidden>Sign out</button>
+        <p class="muted">
+          Set up your session and manage the queue in one place.
+        </p>
+        <div id="hostContent"></div>
+      </section>
+    </main>
+    <footer>Gathringg runs locally. Keep this device secure.</footer>
+    <script src="/static/visitor-shared.js" defer></script>
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>

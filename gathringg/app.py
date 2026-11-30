@@ -23,9 +23,12 @@ from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).parent
 TEMPLATES = {
-    'hospital': ('Hospital intake', 'Patient name'), 'event': ('Event registration', 'Name'),
-    'community': ('Community gathering', 'Name'), 'university': ('University registration', 'Name'),
-    'sports': ('Sports and club activities', 'Name'), 'general': ('General registration', 'Name'),
+    'hospital': ('Hospital intake', 'Patient name'),
+    'event': ('Event registration', 'Name'),
+    'community': ('Community gathering', 'Name'),
+    'university': ('University registration', 'Name'),
+    'sports': ('Sports and club activities', 'Name'),
+    'general': ('General registration', 'Name'),
 }
 DB_HOURS = {24, 48, 72, 168, 336}
 RECORD_HOURS = {24, 72, 168, 336, 504}
@@ -52,13 +55,16 @@ class BodyLimitMiddleware:
                 break
         body = b''.join(chunks)
         delivered = False
+
         async def replay():
             nonlocal delivered
             if not delivered:
                 delivered = True
                 return {'type': 'http.request', 'body': body, 'more_body': False}
             return await receive()
+
         await self.app(scope, replay, send)
+
 
 class SessionInput(BaseModel):
     name: str = Field(min_length=1, max_length=120)
@@ -67,14 +73,18 @@ class SessionInput(BaseModel):
     record_hours: int = 72
     fields: list[dict] | None = None
 
+
 class Answers(BaseModel):
     answers: dict
+
 
 class Status(BaseModel):
     status: str
 
+
 class Accepting(BaseModel):
     accepting: bool
+
 
 class HostLogin(BaseModel):
     password: str = Field(min_length=1)
@@ -86,25 +96,42 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
     if ticket_origin is not None:
         # An explicitly configured RFC1918 IPv4 origin only; it does not grant
         # permission to serve requests from that address or start a listener.
-        match = re.fullmatch(r'(https?)://([0-9.]+)(?::([0-9]{1,5}))?', ticket_origin, re.ASCII) if isinstance(ticket_origin, str) else None
+        match = (
+            re.fullmatch(
+                r'(https?)://([0-9.]+)(?::([0-9]{1,5}))?', ticket_origin, re.ASCII
+            )
+            if isinstance(ticket_origin, str)
+            else None
+        )
         try:
             address = ipaddress.IPv4Address(match.group(2)) if match else None
-            allowed = address is not None and any(address in ipaddress.IPv4Network(net) for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
-            if not allowed or (match.group(3) is not None and not 1 <= int(match.group(3)) <= 65535):
+            allowed = address is not None and any(
+                address in ipaddress.IPv4Network(net)
+                for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+            )
+            if not allowed or (
+                match.group(3) is not None and not 1 <= int(match.group(3)) <= 65535
+            ):
                 raise ValueError
         except ValueError:
-            raise ValueError('ticket_origin must be an HTTP(S) RFC1918 IPv4 origin') from None
+            raise ValueError(
+                'ticket_origin must be an HTTP(S) RFC1918 IPv4 origin'
+            ) from None
     database = Path(database)
     database.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(database, check_same_thread=False)
     db.execute('PRAGMA secure_delete=ON')
-    db.executescript('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB); CREATE TABLE IF NOT EXISTS registrations (ticket TEXT PRIMARY KEY, created REAL, expires REAL, status TEXT, payload BLOB);')
+    db.executescript(
+        'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB); CREATE TABLE IF NOT EXISTS registrations (ticket TEXT PRIMARY KEY, created REAL, expires REAL, status TEXT, payload BLOB);'
+    )
     salt = db.execute("SELECT value FROM meta WHERE key='salt'").fetchone()
     if not salt:
         salt = (secrets.token_bytes(16),)
         db.execute("INSERT INTO meta VALUES ('salt', ?)", salt)
         db.commit()
-    key = base64.urlsafe_b64encode(Scrypt(salt=salt[0], length=32, n=2**14, r=8, p=1).derive(passphrase.encode()))
+    key = base64.urlsafe_b64encode(
+        Scrypt(salt=salt[0], length=32, n=2**14, r=8, p=1).derive(passphrase.encode())
+    )
     cipher = Fernet(key)
     check = db.execute("SELECT value FROM meta WHERE key='check'").fetchone()
     if check:
@@ -114,7 +141,9 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
             db.close()
             raise ValueError('Incorrect passphrase') from exc
     else:
-        db.execute("INSERT INTO meta VALUES ('check', ?)", (cipher.encrypt(b'gathringg'),))
+        db.execute(
+            "INSERT INTO meta VALUES ('check', ?)", (cipher.encrypt(b'gathringg'),)
+        )
         db.commit()
     lock = threading.RLock()
 
@@ -127,6 +156,7 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
                 except BaseException:
                     db.rollback()
                     raise
+
         return wrapper
 
     @asynccontextmanager
@@ -135,6 +165,7 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
             while True:
                 await asyncio.sleep(60)
                 purge()
+
         task = asyncio.create_task(cleanup_loop())
         try:
             yield
@@ -152,7 +183,10 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
     app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
 
     def save_session(value):
-        db.execute("INSERT OR REPLACE INTO meta VALUES ('session', ?)", (cipher.encrypt(json.dumps(value).encode()),))
+        db.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('session', ?)",
+            (cipher.encrypt(json.dumps(value).encode()),),
+        )
         db.commit()
 
     def session():
@@ -175,12 +209,15 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
 
     purge()
 
-
     @app.middleware('http')
     async def guard(request: Request, call_next):
         host = request.headers.get('host', '').lower()
-        match = re.fullmatch(r'(localhost|127\.0\.0\.1|testserver)(?::([0-9]{1,5}))?', host, re.ASCII)
-        if not match or (match.group(2) is not None and not 1 <= int(match.group(2)) <= 65535):
+        match = re.fullmatch(
+            r'(localhost|127\.0\.0\.1|testserver)(?::([0-9]{1,5}))?', host, re.ASCII
+        )
+        if not match or (
+            match.group(2) is not None and not 1 <= int(match.group(2)) <= 65535
+        ):
             return Response(status_code=403)
         origin = request.headers.get('origin')
         if origin and origin not in (f'http://{host}', f'https://{host}'):
@@ -189,7 +226,9 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
         response = await call_next(request)
         response.headers['Cache-Control'] = 'no-store'
         response.headers['X-Content-Type-Options'] = 'nosniff'
-        response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
+        response.headers['Content-Security-Policy'] = (
+            "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
+        )
         return response
 
     def host(token):
@@ -211,7 +250,11 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
             if len(login_attempts) >= 5:
                 raise HTTPException(429, 'Too many login attempts; try again later')
             login_attempts.append(now)
-            candidate = base64.urlsafe_b64encode(Scrypt(salt=salt[0], length=32, n=2**14, r=8, p=1).derive(data.password.encode()))
+            candidate = base64.urlsafe_b64encode(
+                Scrypt(salt=salt[0], length=32, n=2**14, r=8, p=1).derive(
+                    data.password.encode()
+                )
+            )
             if not secrets.compare_digest(candidate, key):
                 raise HTTPException(403, 'Invalid credentials')
             # Bound live tokens as well as their lifetime.
@@ -244,15 +287,40 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
     @synchronized
     def create_session(data: SessionInput, x_host_token: str = Header(None)):
         host(x_host_token)
-        if not data.name.strip(): raise HTTPException(422, 'Session name required')
+        if not data.name.strip():
+            raise HTTPException(422, 'Session name required')
         if purge():
             raise HTTPException(409, 'End the current session first')
-        if data.template not in TEMPLATES or data.database_hours not in DB_HOURS or data.record_hours not in RECORD_HOURS:
+        if (
+            data.template not in TEMPLATES
+            or data.database_hours not in DB_HOURS
+            or data.record_hours not in RECORD_HOURS
+        ):
             raise HTTPException(422, 'Invalid template or retention')
-        fields = data.fields if data.fields is not None else [{'id': 'name', 'label': TEMPLATES[data.template][1], 'type': 'text', 'required': True}]
+        fields = (
+            data.fields
+            if data.fields is not None
+            else [
+                {
+                    'id': 'name',
+                    'label': TEMPLATES[data.template][1],
+                    'type': 'text',
+                    'required': True,
+                }
+            ]
+        )
         validate_fields(fields)
         now = clock()
-        value = {'name': data.name, 'template': data.template, 'fields': fields, 'created': now, 'expires': now + data.database_hours * 3600, 'record_hours': data.record_hours, 'accepting': True}
+        value = {
+            'id': secrets.token_urlsafe(24),
+            'name': data.name,
+            'template': data.template,
+            'fields': fields,
+            'created': now,
+            'expires': now + data.database_hours * 3600,
+            'record_hours': data.record_hours,
+            'accepting': True,
+        }
         save_session(value)
         return value
 
@@ -261,7 +329,8 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
     def accepting(data: Accepting, x_host_token: str = Header(None)):
         host(x_host_token)
         s = purge()
-        if not s: raise HTTPException(404, 'No active session')
+        if not s:
+            raise HTTPException(404, 'No active session')
         s['accepting'] = data.accepting
         save_session(s)
         return s
@@ -279,30 +348,62 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
     @synchronized
     def register(data: Answers):
         s = purge()
-        if not s or not s['accepting']: raise HTTPException(409, 'Registration is closed')
-        validate_answers(s['fields'], data.answers)
+        if not s or not s['accepting']:
+            raise HTTPException(409, 'Registration is closed')
+        answers = dict(data.answers)
+        marker = '__gathringg_session_precondition__'
+        if marker in answers:
+            expected = answers.pop(marker)
+            if not s.get('id') or expected != {
+                'name': s['name'], 'created': s['created'], 'id': s['id']
+            }:
+                raise HTTPException(409, 'Session changed')
+        validate_answers(s['fields'], answers)
         now = clock()
         if s['expires'] <= now:
             purge()
             raise HTTPException(409, 'Registration is closed')
         ticket = secrets.token_urlsafe(18)
-        db.execute('INSERT INTO registrations VALUES (?, ?, ?, ?, ?)', (ticket, now, now + s['record_hours'] * 3600, 'waiting', cipher.encrypt(json.dumps(data.answers).encode())))
+        db.execute(
+            'INSERT INTO registrations VALUES (?, ?, ?, ?, ?)',
+            (
+                ticket,
+                now,
+                now + s['record_hours'] * 3600,
+                'waiting',
+                cipher.encrypt(json.dumps(answers).encode()),
+            ),
+        )
         db.commit()
         return {'ticket': ticket}
 
     @app.get('/api/ticket/{ticket}')
     @synchronized
     def ticket_status(ticket: str):
-        row = db.execute('SELECT status, created, rowid FROM registrations WHERE ticket=?', (ticket,)).fetchone()
-        if not row: raise HTTPException(404, 'Ticket not found')
-        position = db.execute("SELECT COUNT(*) FROM registrations WHERE status='waiting' AND (created<? OR (created=? AND rowid<=?))", (row[1], row[1], row[2])).fetchone()[0] if row[0] == 'waiting' else None
+        row = db.execute(
+            'SELECT status, created, rowid FROM registrations WHERE ticket=?', (ticket,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, 'Ticket not found')
+        position = (
+            db.execute(
+                "SELECT COUNT(*) FROM registrations WHERE status='waiting' AND (created<? OR (created=? AND rowid<=?))",
+                (row[1], row[1], row[2]),
+            ).fetchone()[0]
+            if row[0] == 'waiting'
+            else None
+        )
         return {'status': row[0], 'position': position}
 
     @app.get('/api/ticket/{ticket}/qr')
     @synchronized
     def ticket_qr(ticket: str, request: Request):
         ticket_status(ticket)
-        origin = ticket_origin or request.scope.get('gathringg.visitor_origin') or f"{request.scope['scheme']}://{request.headers['host'].lower()}"
+        origin = (
+            ticket_origin
+            or request.scope.get('gathringg.visitor_origin')
+            or f"{request.scope['scheme']}://{request.headers['host'].lower()}"
+        )
         image = qrcode.make(origin + '/?ticket=' + ticket)
         out = io.BytesIO()
         image.save(out, format='PNG')
@@ -312,50 +413,102 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
     @synchronized
     def registrations(x_host_token: str = Header(None)):
         host(x_host_token)
-        rows = db.execute('SELECT ticket, created, expires, status, payload FROM registrations ORDER BY created, rowid').fetchall()
-        return [{'ticket': r[0], 'created': r[1], 'expires': r[2], 'status': r[3], 'answers': json.loads(cipher.decrypt(r[4]))} for r in rows]
+        rows = db.execute(
+            'SELECT ticket, created, expires, status, payload FROM registrations ORDER BY created, rowid'
+        ).fetchall()
+        return [
+            {
+                'ticket': r[0],
+                'created': r[1],
+                'expires': r[2],
+                'status': r[3],
+                'answers': json.loads(cipher.decrypt(r[4])),
+            }
+            for r in rows
+        ]
 
     @app.post('/api/registrations/{ticket}/status')
     @synchronized
     def set_status(ticket: str, data: Status, x_host_token: str = Header(None)):
         host(x_host_token)
-        if data.status not in ('waiting', 'called', 'completed'): raise HTTPException(422, 'Invalid status')
-        if not db.execute('UPDATE registrations SET status=? WHERE ticket=?', (data.status, ticket)).rowcount: raise HTTPException(404)
+        if data.status not in ('waiting', 'called', 'completed'):
+            raise HTTPException(422, 'Invalid status')
+        if not db.execute(
+            'UPDATE registrations SET status=? WHERE ticket=?', (data.status, ticket)
+        ).rowcount:
+            raise HTTPException(404)
         db.commit()
         return {'status': data.status}
 
     from .visitor import VisitorGate
+
     app.state.visitor_app = VisitorGate(app)
     return app
 
 
 def validate_fields(fields):
-    if not isinstance(fields, list) or not 1 <= len(fields) <= 40: raise HTTPException(422, 'Provide 1 to 40 fields')
+    if not isinstance(fields, list) or not 1 <= len(fields) <= 40:
+        raise HTTPException(422, 'Provide 1 to 40 fields')
     seen = set()
     for f in fields:
-        if not isinstance(f, dict) or not isinstance(f.get('id'), str) or not f['id'].isalnum() or len(f['id']) > 120 or f['id'] in seen or not isinstance(f.get('label'), str) or not f['label'].strip() or len(f['label']) > 120 or f.get('type') not in ('text', 'number', 'date', 'dropdown', 'checkbox', 'radio') or not isinstance(f.get('required'), bool):
+        if (
+            not isinstance(f, dict)
+            or not isinstance(f.get('id'), str)
+            or not f['id'].isalnum()
+            or len(f['id']) > 120
+            or f['id'] in seen
+            or not isinstance(f.get('label'), str)
+            or not f['label'].strip()
+            or len(f['label']) > 120
+            or f.get('type')
+            not in ('text', 'number', 'date', 'dropdown', 'checkbox', 'radio')
+            or not isinstance(f.get('required'), bool)
+        ):
             raise HTTPException(422, 'Invalid field')
-        if f['type'] in ('dropdown', 'radio') and (not isinstance(f.get('options'), list) or not 1 <= len(f['options']) <= 100 or any(not isinstance(o, str) or not o.strip() or len(o) > 120 for o in f['options'])): raise HTTPException(422, 'Invalid options')
+        if f['type'] in ('dropdown', 'radio') and (
+            not isinstance(f.get('options'), list)
+            or not 1 <= len(f['options']) <= 100
+            or any(
+                not isinstance(o, str) or not o.strip() or len(o) > 120
+                for o in f['options']
+            )
+        ):
+            raise HTTPException(422, 'Invalid options')
         seen.add(f['id'])
 
 
 def validate_answers(fields, answers):
     from datetime import date
-    if set(answers) - {f['id'] for f in fields}: raise HTTPException(422, 'Unknown field')
+
+    if set(answers) - {f['id'] for f in fields}:
+        raise HTTPException(422, 'Unknown field')
     for f in fields:
         value = answers.get(f['id'])
-        if value is None or (isinstance(value, str) and not value.strip()) or (f['type'] == 'checkbox' and value is False):
-            if f['required']: raise HTTPException(422, 'Required field missing')
+        if (
+            value is None
+            or (isinstance(value, str) and not value.strip())
+            or (f['type'] == 'checkbox' and value is False)
+        ):
+            if f['required']:
+                raise HTTPException(422, 'Required field missing')
             continue
         if f['type'] == 'checkbox':
-            if not isinstance(value, bool): raise HTTPException(422, 'Invalid checkbox')
-        elif not isinstance(value, str) or len(value) > 2000: raise HTTPException(422, 'Invalid value')
-        elif f['type'] in ('dropdown', 'radio') and value not in f['options']: raise HTTPException(422, 'Invalid option')
+            if not isinstance(value, bool):
+                raise HTTPException(422, 'Invalid checkbox')
+        elif not isinstance(value, str) or len(value) > 2000:
+            raise HTTPException(422, 'Invalid value')
+        elif f['type'] in ('dropdown', 'radio') and value not in f['options']:
+            raise HTTPException(422, 'Invalid option')
         elif f['type'] == 'number':
             try:
                 import math
-                if not math.isfinite(float(value)): raise ValueError()
-            except ValueError: raise HTTPException(422, 'Invalid number')
+
+                if not math.isfinite(float(value)):
+                    raise ValueError()
+            except ValueError:
+                raise HTTPException(422, 'Invalid number')
         elif f['type'] == 'date':
-            try: date.fromisoformat(value)
-            except ValueError: raise HTTPException(422, 'Invalid date')
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                raise HTTPException(422, 'Invalid date')
