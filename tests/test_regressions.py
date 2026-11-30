@@ -87,7 +87,7 @@ def test_field_structure_and_request_size_are_bounded(tmp_path):
     assert (
         client.post(
             '/api/session',
-            content=b' ' * 200000,
+            content=b' ' * (6 * 1024 * 1024 + 1),
             headers={'content-type': 'application/json'},
         ).status_code
         == 413

@@ -2,17 +2,20 @@
 const VisitorShared = (() => {
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) =>
     ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
-  function input(f) {
+  function input(f, descriptionId) {
     const required = f.required ? 'required' : '';
+    const described = descriptionId ? `aria-describedby="${descriptionId}"` : '';
+    if (f.type === 'textarea')
+      return `<textarea name="${esc(f.id)}" aria-label="${esc(f.label)}" maxlength="2000" ${described} ${required}></textarea>`;
     if (f.type === 'dropdown')
-      return `<select name="${esc(f.id)}" aria-label="${esc(f.label)}" ${required}><option value="">Select an option</option>${f.options.map(o => `<option>${esc(o)}</option>`).join('')}</select>`;
+      return `<select name="${esc(f.id)}" aria-label="${esc(f.label)}" ${described} ${required}><option value="">Select an option</option>${f.options.map(o => `<option>${esc(o)}</option>`).join('')}</select>`;
     if (f.type === 'radio')
-      return f.options.map(o => `<label class="option"><input type="radio" name="${esc(f.id)}" value="${esc(o)}" ${required}> ${esc(o)}</label>`).join('');
-    return `<input name="${esc(f.id)}" aria-label="${esc(f.label)}" type="${esc(f.type)}" ${required}>`;
+      return f.options.map(o => `<label class="option"><input type="radio" name="${esc(f.id)}" value="${esc(o)}" ${described} ${required}> ${esc(o)}</label>`).join('');
+    return `<input name="${esc(f.id)}" aria-label="${esc(f.label)}" type="${esc(f.type)}" ${f.type === 'number' ? 'step="any"' : ''} ${described} ${required}>`;
   }
   function registration(fields, shell) {
     const hostShell = shell === 'host';
-    return `<h2>Registration</h2>${hostShell ? '<p class="muted">Please complete the details below.</p>' : ''}<form id="register">${fields.map(f => `<fieldset${hostShell ? ' class="field"' : ''}><legend>${esc(f.label)} ${hostShell ? (f.required ? '<span>*</span>' : '<small>Optional</small>') : (f.required ? '*' : '(optional)')}</legend>${input(f)}</fieldset>`).join('')}<button${hostShell ? ' class="primary"' : ''}>${hostShell ? 'Get my ticket →' : 'Get my ticket'}</button></form>`;
+    return `<h2>Registration</h2>${hostShell ? '<p class="muted">Please complete the details below.</p>' : ''}<form id="register">${fields.map((f, i) => { const id = f.description ? `registration-description-${i}` : ''; return `<fieldset${hostShell ? ' class="field"' : ''}><legend>${esc(f.label)} ${hostShell ? (f.required ? '<span>*</span>' : '<small>Optional</small>') : (f.required ? '*' : '(optional)')}</legend>${id ? `<p id="${id}">${esc(f.description)}</p>` : ''}${input(f, id)}</fieldset>`; }).join('')}<button${hostShell ? ' class="primary"' : ''}>${hostShell ? 'Get my ticket →' : 'Get my ticket'}</button></form>`;
   }
   function answers(fields, data) {
     const result = {};
@@ -22,10 +25,16 @@ const VisitorShared = (() => {
     });
     return result;
   }
+  function registrationAnswers(session, data) {
+    const result = answers(session.fields, data);
+    if (session.id) result.__gathringg_session_precondition__ = {name: session.name, created: session.created, id: session.id};
+    return result;
+  }
   function ticket(ticket, status, shell) {
     const position = status.position ? ' · Position ' + esc(status.position) : '';
     const content = `${esc(status.status)}${position}`;
     return `<h2>Your ticket</h2><p>Keep this page or QR code to check your status.</p><img class="qr" alt="Ticket QR code" src="/api/ticket/${encodeURIComponent(ticket)}/qr"><p class="ticket">${esc(ticket)}</p>${shell === 'host' ? `<div class="status">${content}</div>` : `<p>${content}</p>`}<button id="refresh">Refresh status</button>`;
   }
-  return { registration, answers, ticket };
+  const sessionChangedMessage = 'The session has changed. Copy your answers before you refresh to load the current form; your answers will be lost when you refresh.';
+  return { registration, answers, registrationAnswers, ticket, sessionChangedMessage };
 })();

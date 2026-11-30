@@ -3,6 +3,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -17,21 +18,28 @@ import qrcode
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).parent
 TEMPLATES = {
-    'hospital': ('Hospital intake', 'Patient name'),
-    'event': ('Event registration', 'Name'),
-    'community': ('Community gathering', 'Name'),
-    'university': ('University registration', 'Name'),
-    'sports': ('Sports and club activities', 'Name'),
-    'general': ('General registration', 'Name'),
+    'hospital': ('Hospital intake', [('name', 'Patient name', True)]),
+    'event': ('Event registration', [('name', 'Name', True), ('event', 'Event or activity', False)]),
+    'community': ('Community gathering', [('name', 'Name', True), ('activity', 'Activity or group', False)]),
+    'university': ('University registration', [('name', 'Name', True), ('department', 'Department or course', False)]),
+    'sports': ('Sports and club activities', [('name', 'Name', True), ('activity', 'Sport or club', False)]),
+    'general': ('General registration', [('name', 'Name', True)]),
 }
+
+
+def template_fields(template):
+    return [{'id': identifier, 'label': label, 'type': 'text', 'required': required}
+            for identifier, label, required in TEMPLATES[template][1]]
 DB_HOURS = {24, 48, 72, 168, 336}
 RECORD_HOURS = {24, 72, 168, 336, 504}
+CLEANUP_INTERVAL = 60
+logger = logging.getLogger(__name__)
 
 
 class BodyLimitMiddleware:
@@ -41,19 +49,26 @@ class BodyLimitMiddleware:
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http':
             return await self.app(scope, receive, send)
-        chunks, size = [], 0
+        # The host form schema permits 40 fields with 100 long options each.
+        # JSON-escaped non-BMP characters can occupy 12 bytes per character.
+        limit = self.limit
+        if scope['method'] == 'POST':
+            if scope['path'] == '/api/session':
+                limit = 6 * 1024 * 1024
+            elif scope['path'] == '/api/register':
+                limit = 1024 * 1024
+        body = bytearray()
         while True:
             message = await receive()
             if message['type'] != 'http.request':
                 return
             chunk = message.get('body', b'')
-            size += len(chunk)
-            if size > self.limit:
+            if len(body) + len(chunk) > limit:
                 return await Response(status_code=413)(scope, receive, send)
-            chunks.append(chunk)
+            body.extend(chunk)
             if not message.get('more_body', False):
                 break
-        body = b''.join(chunks)
+        body = bytes(body)
         delivered = False
 
         async def replay():
@@ -120,6 +135,14 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
     database = Path(database)
     database.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(database, check_same_thread=False)
+    try:
+        return _create_app_initialized(db, passphrase, clock, ticket_origin)
+    except BaseException:
+        db.close()
+        raise
+
+
+def _create_app_initialized(db, passphrase, clock, ticket_origin):
     db.execute('PRAGMA secure_delete=ON')
     db.executescript(
         'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB); CREATE TABLE IF NOT EXISTS registrations (ticket TEXT PRIMARY KEY, created REAL, expires REAL, status TEXT, payload BLOB);'
@@ -138,7 +161,6 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
         try:
             cipher.decrypt(check[0])
         except InvalidToken as exc:
-            db.close()
             raise ValueError('Incorrect passphrase') from exc
     else:
         db.execute(
@@ -163,8 +185,11 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
     async def lifespan(app):
         async def cleanup_loop():
             while True:
-                await asyncio.sleep(60)
-                purge()
+                await asyncio.sleep(CLEANUP_INTERVAL)
+                try:
+                    purge()
+                except Exception:
+                    logger.error('Background expiry failed; will retry')
 
         task = asyncio.create_task(cleanup_loop())
         try:
@@ -196,8 +221,9 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
         return json.loads(cipher.decrypt(row[0]))
 
     @synchronized
-    def purge():
-        now = clock()
+    def purge(now=None):
+        if now is None:
+            now = clock()
         s = session()
         if s and s['expires'] <= now:
             db.execute('DELETE FROM registrations')
@@ -222,6 +248,13 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
         origin = request.headers.get('origin')
         if origin and origin not in (f'http://{host}', f'https://{host}'):
             return Response(status_code=403)
+        # Guard runs outside BodyLimitMiddleware. Authenticate the large host
+        # upload before buffering it; the endpoint checks again after reading.
+        if request.method == 'POST' and request.url.path == '/api/session':
+            try:
+                host_access(request.headers.get('x-host-token'))
+            except HTTPException:
+                return JSONResponse({'detail': 'Host access required'}, status_code=403)
         purge()
         response = await call_next(request)
         response.headers['Cache-Control'] = 'no-store'
@@ -237,6 +270,8 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
             if expiry is None or expiry <= time.monotonic():
                 host_tokens.pop(token, None)
                 raise HTTPException(403, 'Host access required')
+
+    host_access = host
 
     @app.get('/', response_class=HTMLResponse)
     def home():
@@ -276,7 +311,7 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
 
     @app.get('/api/templates')
     def templates():
-        return [{'id': k, 'name': v[0]} for k, v in TEMPLATES.items()]
+        return [{'id': k, 'name': v[0], 'fields': template_fields(k)} for k, v in TEMPLATES.items()]
 
     @app.get('/api/session')
     @synchronized
@@ -300,14 +335,7 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
         fields = (
             data.fields
             if data.fields is not None
-            else [
-                {
-                    'id': 'name',
-                    'label': TEMPLATES[data.template][1],
-                    'type': 'text',
-                    'required': True,
-                }
-            ]
+            else template_fields(data.template)[:1]
         )
         validate_fields(fields)
         now = clock()
@@ -361,7 +389,7 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
         validate_answers(s['fields'], answers)
         now = clock()
         if s['expires'] <= now:
-            purge()
+            purge(now)
             raise HTTPException(409, 'Registration is closed')
         ticket = secrets.token_urlsafe(18)
         db.execute(
@@ -380,6 +408,7 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
     @app.get('/api/ticket/{ticket}')
     @synchronized
     def ticket_status(ticket: str):
+        purge()
         row = db.execute(
             'SELECT status, created, rowid FROM registrations WHERE ticket=?', (ticket,)
         ).fetchone()
@@ -413,6 +442,7 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
     @synchronized
     def registrations(x_host_token: str = Header(None)):
         host(x_host_token)
+        purge()
         rows = db.execute(
             'SELECT ticket, created, expires, status, payload FROM registrations ORDER BY created, rowid'
         ).fetchall()
@@ -433,6 +463,7 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
         host(x_host_token)
         if data.status not in ('waiting', 'called', 'completed'):
             raise HTTPException(422, 'Invalid status')
+        purge()
         if not db.execute(
             'UPDATE registrations SET status=? WHERE ticket=?', (data.status, ticket)
         ).rowcount:
@@ -461,8 +492,9 @@ def validate_fields(fields):
             or not f['label'].strip()
             or len(f['label']) > 120
             or f.get('type')
-            not in ('text', 'number', 'date', 'dropdown', 'checkbox', 'radio')
+            not in ('text', 'textarea', 'number', 'date', 'dropdown', 'checkbox', 'radio')
             or not isinstance(f.get('required'), bool)
+            or ('description' in f and (not isinstance(f['description'], str) or len(f['description']) > 500))
         ):
             raise HTTPException(422, 'Invalid field')
         if f['type'] in ('dropdown', 'radio') and (

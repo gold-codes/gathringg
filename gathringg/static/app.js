@@ -25,39 +25,7 @@ function clearHost() {
   $("#notice").textContent = "";
   if (previous) revokeHost(previous);
 }
-// Templates are editable starting points; avoid collecting sensitive information by default.
-const presets = {
-  hospital: [
-    { id: "name", label: "Patient name", type: "text", required: true },
-  ],
-  event: [
-    { id: "name", label: "Name", type: "text", required: true },
-    { id: "event", label: "Event or activity", type: "text", required: false },
-  ],
-  community: [
-    { id: "name", label: "Name", type: "text", required: true },
-    {
-      id: "activity",
-      label: "Activity or group",
-      type: "text",
-      required: false,
-    },
-  ],
-  university: [
-    { id: "name", label: "Name", type: "text", required: true },
-    {
-      id: "department",
-      label: "Department or course",
-      type: "text",
-      required: false,
-    },
-  ],
-  sports: [
-    { id: "name", label: "Name", type: "text", required: true },
-    { id: "activity", label: "Sport or club", type: "text", required: false },
-  ],
-  general: [{ id: "name", label: "Name", type: "text", required: true }],
-};
+
 const esc = (s) =>
   String(s ?? "").replace(
     /[&<>"']/g,
@@ -92,7 +60,9 @@ async function api(path, options = {}) {
         if (!$("#host").hidden) host();
       }
       throw Error(
-        typeof data.detail === "string"
+        path === "/api/register" && r.status === 409 && data.detail === "Session changed"
+          ? VisitorShared.sessionChangedMessage
+          : typeof data.detail === "string"
           ? data.detail
           : "Check the form and try again.",
       );
@@ -122,12 +92,13 @@ async function visitor() {
     $("#visitorCard").textContent = "Registration is currently closed.";
     return;
   }
+  const renderedSession = session;
   $("#visitorCard").innerHTML =
-    VisitorShared.registration(session.fields, "host");
+    VisitorShared.registration(renderedSession.fields, "host");
   $("#register").onsubmit = async (e) => {
     e.preventDefault();
     try {
-      const answers = VisitorShared.answers(session.fields, new FormData(e.target));
+      const answers = VisitorShared.registrationAnswers(renderedSession, new FormData(e.target));
       const r = await api("/api/register", {
         method: "POST",
         body: JSON.stringify({ answers }),
@@ -234,7 +205,7 @@ async function setup(generation) {
   const templates = await api("/api/templates");
   if (generation !== hostGeneration) return;
   const templateFields = (id) =>
-    (presets[id] || presets.general).map((f) => ({ ...f }));
+    (templates.find((t) => t.id === id)?.fields || []).map((f) => ({ ...f, ...(f.options ? {options: [...f.options]} : {}) }));
   fields = templateFields(templates[0]?.id);
   $("#hostContent").innerHTML =
     `<div class="card"><h2>Create a session</h2><form id="setup"><div class="grid"><label>Session name<input name="name" required maxlength="120" placeholder="e.g. Community open day"></label><label>Template<select name="template">${templates.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join("")}</select></label><label>Session lifetime<select name="database_hours"><option value="24">24 hours</option><option value="48">48 hours</option><option value="72">72 hours</option><option value="168">1 week</option><option value="336">2 weeks</option></select></label><label>Record lifetime<select name="record_hours"><option value="24">24 hours</option><option value="72" selected>72 hours</option><option value="168">1 week</option><option value="336">2 weeks</option><option value="504">3 weeks</option></select></label></div><h3>Registration form</h3><p class="muted">Add and arrange the information you need. Only collect what is necessary.</p><div id="fields"></div><button type="button" id="add">+ Add field</button><hr><button class="primary">Start session →</button></form></div>`;
@@ -242,7 +213,7 @@ async function setup(generation) {
     $("#fields").innerHTML = fields
       .map(
         (f, i) =>
-          `<div class="builder"><input aria-label="Field label" data-i="${i}" data-key="label" value="${esc(f.label)}" required><select aria-label="Field type" data-i="${i}" data-key="type">${["text", "number", "date", "dropdown", "checkbox", "radio"].map((t) => `<option ${t === f.type ? "selected" : ""}>${t}</option>`).join("")}</select><label class="option"><input type="checkbox" data-i="${i}" data-key="required" ${f.required ? "checked" : ""}> Required</label>${["dropdown", "radio"].includes(f.type) ? `<input aria-label="Options separated by commas" data-i="${i}" data-key="options" value="${esc((f.options || []).join(", "))}" placeholder="Options, separated by commas" required>` : ""}<button type="button" aria-label="Move field up" data-move="${i}" data-dir="-1">↑</button><button type="button" aria-label="Move field down" data-move="${i}" data-dir="1">↓</button><button type="button" aria-label="Remove field" data-remove="${i}">×</button></div>`,
+          `<div class="builder"><input aria-label="Field label" data-i="${i}" data-key="label" value="${esc(f.label)}" maxlength="120" required><input aria-label="Field description" data-i="${i}" data-key="description" value="${esc(f.description || '')}" maxlength="500" placeholder="Optional description"><select aria-label="Field type" data-i="${i}" data-key="type">${["text", "textarea", "number", "date", "dropdown", "checkbox", "radio"].map((t) => `<option ${t === f.type ? "selected" : ""}>${t}</option>`).join("")}</select><label class="option"><input type="checkbox" data-i="${i}" data-key="required" ${f.required ? "checked" : ""}> Required</label>${["dropdown", "radio"].includes(f.type) ? `<input aria-label="Options separated by commas" data-i="${i}" data-key="options" value="${esc((f.options || []).join(", "))}" placeholder="Options, separated by commas" required>` : ""}<button type="button" aria-label="Move field ${i + 1}: ${esc(f.label)} up" data-move="${i}" data-dir="-1">↑</button><button type="button" aria-label="Move field ${i + 1}: ${esc(f.label)} down" data-move="${i}" data-dir="1">↓</button><button type="button" aria-label="Remove field ${i + 1}: ${esc(f.label)}" data-remove="${i}">×</button></div>`,
       )
       .join("");
     document.querySelectorAll("[data-key]").forEach(
@@ -259,14 +230,19 @@ async function setup(generation) {
                     .map((x) => x.trim())
                     .filter(Boolean)
                 : el.value;
-          if (k === "type") draw();
+          if (k === "type") {
+            draw();
+            document.querySelector(`[data-i="${el.dataset.i}"][data-key="type"]`)?.focus();
+          }
         }),
     );
     document.querySelectorAll("[data-remove]").forEach(
       (el) =>
         (el.onclick = () => {
-          fields.splice(+el.dataset.remove, 1);
+          const i = +el.dataset.remove;
+          fields.splice(i, 1);
           draw();
+          (document.querySelector(`[data-i="${Math.min(i, fields.length - 1)}"][data-key="label"]`) || $("#add"))?.focus();
         }),
     );
     document.querySelectorAll("[data-move]").forEach(
@@ -277,6 +253,7 @@ async function setup(generation) {
           if (j >= 0 && j < fields.length) {
             [fields[i], fields[j]] = [fields[j], fields[i]];
             draw();
+            document.querySelector(`[data-move="${j}"][data-dir="${el.dataset.dir}"]`)?.focus();
           }
         }),
     );
@@ -305,6 +282,7 @@ async function setup(generation) {
       required: false,
     });
     draw();
+    document.querySelector(`[data-i="${fields.length - 1}"][data-key="label"]`)?.focus();
   };
   $("#setup").onsubmit = async (e) => {
     e.preventDefault();

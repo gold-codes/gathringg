@@ -63,6 +63,48 @@ def test_timeout_cleans_up_live_child_and_suppresses_exception_details(monkeypat
     assert children[0].poll() is not None
 
 
+def test_transient_temporary_cleanup_permission_error_retries_before_success(monkeypatch, capsys):
+    cleanup = smoke.tempfile.TemporaryDirectory.cleanup
+    attempts = []
+
+    def flaky_cleanup(directory):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise PermissionError('private-path secret-value')
+        return cleanup(directory)
+
+    monkeypatch.setattr(smoke.tempfile.TemporaryDirectory, 'cleanup', flaky_cleanup)
+    smoke.main()
+    captured = capsys.readouterr()
+    assert len(attempts) == 2
+    assert 'identities verified' in captured.out
+    assert 'private-path' not in captured.out + captured.err
+    assert 'secret-value' not in captured.out + captured.err
+
+
+def test_persistent_cleanup_failure_is_bounded_and_never_reports_success(monkeypatch, capsys):
+    cleanup = smoke.tempfile.TemporaryDirectory.cleanup
+    directories = []
+
+    def denied(directory):
+        directories.append(directory)
+        raise PermissionError('private-path secret-value')
+
+    monkeypatch.setattr(smoke.tempfile.TemporaryDirectory, 'cleanup', denied)
+    try:
+        with pytest.raises(PermissionError):
+            smoke.main()
+        captured = capsys.readouterr()
+        assert len(directories) == 5
+        assert (Path(directories[0].name) / 'smoke.sqlite').exists()
+        assert 'identities verified' not in captured.out
+        assert 'private-path' not in captured.out + captured.err
+        assert 'secret-value' not in captured.out + captured.err
+    finally:
+        if directories:
+            cleanup(directories[0])
+
+
 def test_cli_suppresses_unexpected_exception_text():
     script = Path(__file__).resolve().parents[1] / 'tools' / 'smoke_startup.py'
     code = ("import runpy, socket, urllib.request; "

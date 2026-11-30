@@ -39,6 +39,7 @@ legend {
   margin-bottom: 0.4rem;
 }
 input:not([type="checkbox"]):not([type="radio"]),
+textarea,
 select {
   width: 100%;
   padding: 0.8rem;

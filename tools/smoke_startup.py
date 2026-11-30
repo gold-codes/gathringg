@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
@@ -26,6 +27,24 @@ def check_identity(response, marker, name):
         raise RuntimeError(f'{name} listener identity mismatch or response too large')
 
 
+@contextmanager
+def disposable_directory():
+    directory = tempfile.TemporaryDirectory()
+    try:
+        yield directory.name
+    finally:
+        # Windows can briefly retain a handle after child process termination.
+        # Never ignore a persistent failure or delete outside this owned directory.
+        for attempt in range(5):
+            try:
+                directory.cleanup()
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.2)
+
+
 def main():
     host_port = free_port()
     visitor_port = free_port()
@@ -35,7 +54,7 @@ def main():
     log = bytearray()
     lock = threading.Lock()
     stage = 'child startup'
-    with tempfile.TemporaryDirectory() as directory:
+    with disposable_directory() as directory:
         process = subprocess.Popen(
             [sys.executable, '-c',
              "import getpass, runpy; getpass.getpass = lambda prompt: input(prompt); "
@@ -99,7 +118,6 @@ def main():
                 if f'Uvicorn running on http://127.0.0.1:{port} '.encode() not in output:
                     raise RuntimeError(f'child did not report starting listener on port {port}')
             check_health()
-            print('CLI startup: host and visitor identities verified; visitor host login 404')
         finally:
             failed = sys.exc_info()[0] is not None
             if not process.stdin.closed:
@@ -118,6 +136,7 @@ def main():
             process.stdout.close()
             if failed:
                 print(f'CLI startup failed: {stage}', file=sys.stderr)
+    print('CLI startup: host and visitor identities verified; visitor host login 404')
 
 
 if __name__ == '__main__':

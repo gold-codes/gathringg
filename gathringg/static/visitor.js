@@ -5,7 +5,9 @@ async function api(path, options = {}) {
   const data = await r.json().catch(() => ({}));
   if (!r.ok)
     throw Error(
-      typeof data.detail === "string"
+      path === "/api/register" && r.status === 409 && data.detail === "Session changed"
+        ? VisitorShared.sessionChangedMessage
+        : typeof data.detail === "string"
         ? data.detail
         : "Check the form and try again.",
     );
@@ -40,7 +42,7 @@ async function start() {
     VisitorShared.registration(session.fields, "visitor");
   $("#register").onsubmit = async (e) => {
     e.preventDefault();
-    const answers = VisitorShared.answers(session.fields, new FormData(e.target));
+    const answers = VisitorShared.registrationAnswers(session, new FormData(e.target));
     try {
       const result = await api("/api/register", {
         method: "POST",
