@@ -4,7 +4,7 @@ A local front desk prototype for registration and queue management. This is an i
 
 ## Setup and run
 
-The reproducible development setup targets CPython 3.14 and Node.js 24. It was tested on Windows with Python 3.14.9 and Node 24.19.0; the Linux workflow is provided but has not yet been run. Other versions are not verified. Node is only needed for the JavaScript tests. No npm packages are required.
+The reproducible development setup targets CPython 3.14 and Node.js 24. It was tested on Windows with Python 3.14.9 and Node 24.19.0. A Linux workflow has been drafted but is not published in this repository and has not been run. Other versions are not verified. Node is only needed for the JavaScript tests. No npm packages are required.
 
 From the project directory on Windows (PowerShell):
 
@@ -33,7 +33,9 @@ Use `.venv/bin/python` on Linux or macOS. The smoke check runs the CLI entry poi
 
 ## Current features
 
-Create one session at a time, choose one of six starting templates, edit and reorder form fields, select retention, register a visitor, display an opaque ticket and QR code, and manage waiting/called/completed queue statuses. The templates provide editable starter fields, not specialised workflows. A session can be paused or ended. Ticket QR codes contain a URL and random bearer token, not form answers. Ticket holders can check status and queue position. The visible ticket page and host dashboard poll for updates every five seconds; dashboard polling pauses while a queue control has focus. Manual refresh is also available.
+Create and select multiple sessions, each with its own visitor link and isolated registration queue. Choose one of six starting templates, edit and reorder form fields, select retention, register visitors, display opaque tickets and QR codes, and manage waiting/called/completed queue statuses. The templates provide editable starter fields, not specialised workflows. Each session can be paused or ended. Ticket QR codes contain a URL and random bearer token, not form answers. Ticket holders can check status and queue position. The visible ticket page and host dashboard poll for updates every five seconds; dashboard polling pauses while a queue control has focus. Manual refresh is also available.
+
+Existing single-session databases continue in legacy mode until an optional offline migration. See [MIGRATION.md](MIGRATION.md) for the required exclusive-ownership, backup, cutover and rollback precautions.
 
 Database lifetime applies to the session and all its records; record lifetime starts at registration. The earlier expiry wins. Original timestamps are retained until deletion. Expired records are removed at startup, before requests, and approximately every minute while the server runs. The SQLite file and key-check metadata remain after session expiry; this is logical data expiry, not destruction of the database file. Operating-system time changes affect expiry.
 
