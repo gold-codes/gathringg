@@ -53,9 +53,9 @@ class BodyLimitMiddleware:
         # JSON-escaped non-BMP characters can occupy 12 bytes per character.
         limit = self.limit
         if scope['method'] == 'POST':
-            if scope['path'] == '/api/session':
+            if scope['path'] in ('/api/session', '/api/sessions'):
                 limit = 6 * 1024 * 1024
-            elif scope['path'] == '/api/register':
+            elif scope['path'] == '/api/register' or re.fullmatch(r'/api/sessions/[A-Za-z0-9_-]{32}/register', scope['path'], re.ASCII):
                 limit = 1024 * 1024
         body = bytearray()
         while True:
@@ -143,6 +143,22 @@ def create_app(database: Path, passphrase: str, clock=time.time, *, ticket_origi
 
 
 def _create_app_initialized(db, passphrase, clock, ticket_origin):
+    # Never silently upgrade an existing database, including partially created
+    # v2 schemas. Only a freshly empty database may be initialized here.
+    objects = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
+    names = {row[0] for row in objects}
+    legacy = bool(names) and names == {'meta', 'registrations'}
+    if names and 'meta' in names and (not db.execute("SELECT 1 FROM meta WHERE key='salt'").fetchone() or not db.execute("SELECT 1 FROM meta WHERE key='check'").fetchone()):
+        raise RuntimeError('Database key metadata incomplete; migration or offline repair required')
+    if names and not legacy:
+        if not {'meta', 'registrations', 'sessions_v2', 'tickets_v2', 'gathringg_schema'} <= names:
+            raise RuntimeError('Incomplete database schema; offline repair required')
+        try:
+            versions = db.execute('SELECT version FROM gathringg_schema').fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise ValueError('Invalid database schema marker') from exc
+        if versions != [(2,)]:
+            raise ValueError('Invalid database schema marker')
     db.execute('PRAGMA secure_delete=ON')
     db.executescript(
         'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB); CREATE TABLE IF NOT EXISTS registrations (ticket TEXT PRIMARY KEY, created REAL, expires REAL, status TEXT, payload BLOB);'
@@ -166,6 +182,16 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
         db.execute(
             "INSERT INTO meta VALUES ('check', ?)", (cipher.encrypt(b'gathringg'),)
         )
+        db.commit()
+    if not legacy:
+        db.executescript('''
+        CREATE TABLE IF NOT EXISTS sessions_v2 (id TEXT PRIMARY KEY, expires REAL NOT NULL, payload BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS tickets_v2 (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, ticket TEXT NOT NULL UNIQUE, created REAL NOT NULL, expires REAL NOT NULL, status TEXT NOT NULL, payload BLOB NOT NULL);
+        CREATE INDEX IF NOT EXISTS tickets_v2_session ON tickets_v2(session_id, seq);
+    ''')
+    if not names:
+        db.execute('CREATE TABLE gathringg_schema (version INTEGER NOT NULL)')
+        db.execute('INSERT INTO gathringg_schema VALUES (2)')
         db.commit()
     lock = threading.RLock()
 
@@ -230,6 +256,9 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
             db.execute("DELETE FROM meta WHERE key='session'")
             s = None
         db.execute('DELETE FROM registrations WHERE expires <= ?', (now,))
+        if not legacy:
+            db.execute('DELETE FROM tickets_v2 WHERE expires<=? OR session_id IN (SELECT id FROM sessions_v2 WHERE expires<=?)', (now, now))
+            db.execute('DELETE FROM sessions_v2 WHERE expires<=?', (now,))
         db.commit()
         return s
 
@@ -237,6 +266,8 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
 
     @app.middleware('http')
     async def guard(request: Request, call_next):
+        if legacy and request.url.path.startswith('/api/sessions'):
+            return JSONResponse({'detail': 'Offline migration required'}, status_code=503)
         host = request.headers.get('host', '').lower()
         match = re.fullmatch(
             r'(localhost|127\.0\.0\.1|testserver)(?::([0-9]{1,5}))?', host, re.ASCII
@@ -250,7 +281,7 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
             return Response(status_code=403)
         # Guard runs outside BodyLimitMiddleware. Authenticate the large host
         # upload before buffering it; the endpoint checks again after reading.
-        if request.method == 'POST' and request.url.path == '/api/session':
+        if request.method == 'POST' and request.url.path in ('/api/session', '/api/sessions'):
             try:
                 host_access(request.headers.get('x-host-token'))
             except HTTPException:
@@ -276,6 +307,14 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
     @app.get('/', response_class=HTMLResponse)
     def home():
         return (ROOT / 'static' / 'index.html').read_text(encoding='utf8')
+
+    @app.get('/api/host/visitor-config')
+    def visitor_config(x_host_token: str = Header(None)):
+        host(x_host_token)
+        origin = getattr(app.state, 'visitor_origin', None)
+        if origin is None:
+            raise HTTPException(503, 'Visitor listener not configured')
+        return {'origin': origin}
 
     @app.post('/api/host/login')
     def host_login(data: HostLogin):
@@ -409,6 +448,17 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
     @synchronized
     def ticket_status(ticket: str):
         purge()
+        now = clock()
+        scoped = None if legacy else db.execute(
+            'SELECT t.status,t.created,t.seq,t.session_id FROM tickets_v2 t JOIN sessions_v2 s ON s.id=t.session_id WHERE t.ticket=? AND t.expires>? AND s.expires>?',
+            (ticket, now, now),
+        ).fetchone()
+        if scoped:
+            position = db.execute(
+                "SELECT COUNT(*) FROM tickets_v2 WHERE session_id=? AND status='waiting' AND expires>? AND (created<? OR (created=? AND seq<=?))",
+                (scoped[3], now, scoped[1], scoped[1], scoped[2]),
+            ).fetchone()[0] if scoped[0] == 'waiting' else None
+            return {'status': scoped[0], 'position': position}
         row = db.execute(
             'SELECT status, created, rowid FROM registrations WHERE ticket=?', (ticket,)
         ).fetchone()
@@ -471,6 +521,10 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
         db.commit()
         return {'status': data.status}
 
+    from .multi_session import install
+    install(app, db, cipher, clock, synchronized, host, SessionInput, Answers,
+            Accepting, Status, TEMPLATES, template_fields, validate_fields,
+            validate_answers, DB_HOURS, RECORD_HOURS)
     from .visitor import VisitorGate
 
     app.state.visitor_app = VisitorGate(app)

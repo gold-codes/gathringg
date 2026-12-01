@@ -2,7 +2,10 @@ const $ = (s) => document.querySelector(s);
 let token = "",
   session = null,
   fields = [],
-  hostGeneration = 0;
+  hostGeneration = 0,
+  selectedSessionId = null,
+  hostViewGeneration = 0,
+  visitorOrigin = null;
 function revokeHost(previous) {
   fetch("/api/host/logout", {
     method: "POST",
@@ -18,6 +21,8 @@ function revokeHost(previous) {
 }
 function clearHost() {
   hostGeneration++;
+  hostViewGeneration++;
+  selectedSessionId = null;
   const previous = token;
   token = "";
   $("#hostContent").innerHTML = "";
@@ -59,13 +64,15 @@ async function api(path, options = {}) {
         generation = hostGeneration;
         if (!$("#host").hidden) host();
       }
-      throw Error(
-        path === "/api/register" && r.status === 409 && data.detail === "Session changed"
+      const error = Error(
+        (path === "/api/register" || /^\/api\/sessions\/[^/]+\/register$/.test(path)) && r.status === 409 && data.detail === "Session changed"
           ? VisitorShared.sessionChangedMessage
           : typeof data.detail === "string"
           ? data.detail
           : "Check the form and try again.",
       );
+      error.status = r.status;
+      throw error;
     }
     return data;
   } catch (error) {
@@ -80,10 +87,12 @@ function notify(e) {
 }
 
 async function visitor() {
-  session = await api("/api/session");
-  $("#sessionTitle").textContent = session?.name || "Your visit starts here.";
+  const sessionId = new URLSearchParams(location.search).get("session");
   const ticket = new URLSearchParams(location.search).get("ticket");
   if (ticket) return showTicket(ticket);
+  if (sessionId === "") throw Error("Invalid session link.");
+  session = await api(sessionId ? "/api/sessions/" + encodeURIComponent(sessionId) : "/api/session");
+  $("#sessionTitle").textContent = session?.name || "Your visit starts here.";
   if (!session) {
     $("#visitorCard").textContent = "No active session.";
     return;
@@ -99,7 +108,7 @@ async function visitor() {
     e.preventDefault();
     try {
       const answers = VisitorShared.registrationAnswers(renderedSession, new FormData(e.target));
-      const r = await api("/api/register", {
+      const r = await api(sessionId ? "/api/sessions/" + encodeURIComponent(sessionId) + "/register" : "/api/register", {
         method: "POST",
         body: JSON.stringify({ answers }),
       });
@@ -153,19 +162,58 @@ async function host() {
     };
     return;
   }
-  session = await api("/api/session");
-  if (generation !== hostGeneration) return;
-  if (!session) return setup(generation);
-  let rows = await api("/api/registrations");
-  if (generation !== hostGeneration) return;
+  const view = ++hostViewGeneration;
+  let sessions;
+  let migrationNeeded = false;
+  try {
+    sessions = await api("/api/sessions");
+    if (!Array.isArray(sessions)) throw Error("Invalid sessions response");
+  } catch (error) {
+    if (error.status !== 503 || error.message !== "Offline migration required") throw error;
+    migrationNeeded = true;
+    sessions = [];
+  }
+  if (generation !== hostGeneration || view !== hostViewGeneration) return;
+  const legacySession = await api("/api/session");
+  if (generation !== hostGeneration || view !== hostViewGeneration) return;
+  const choices = [...(legacySession ? [{...legacySession, choice: "__legacy__", legacy: true}] : []),
+    ...sessions.map(item => ({...item, choice: item.id, legacy: false}))];
+  if (!choices.length) return setup(generation, migrationNeeded);
+  if (!choices.some(item => item.choice === selectedSessionId)) selectedSessionId = choices[0].choice;
+  const selected = choices.find(item => item.choice === selectedSessionId);
+  session = selected;
+  const base = selected.legacy ? "/api/session" : "/api/sessions/" + encodeURIComponent(selected.id);
+  const rows = await api(selected.legacy ? "/api/registrations" : base + "/registrations");
+  if (generation !== hostGeneration || view !== hostViewGeneration) return;
+  const config = await api("/api/host/visitor-config");
+  if (generation !== hostGeneration || view !== hostViewGeneration) return;
+  const visitorUrl = new URL("/", visitorOrigin || config.origin);
+  if (!selected.legacy) visitorUrl.searchParams.set("session", selected.id);
   $("#hostContent").innerHTML =
-    `<div class="stats"><div><b>${rows.length}</b><span>Registrations</span></div><div><b>${rows.filter((r) => r.status === "waiting").length}</b><span>Waiting</span></div><div><b>${rows.filter((r) => r.status === "completed").length}</b><span>Completed</span></div></div><div class="card"><div class="bar"><div><h2>${esc(session.name)}</h2><p class="muted">${session.accepting ? "Accepting registrations" : "Registration paused"} · Expires ${esc(new Date(session.expires * 1000).toLocaleString())}</p></div><div><button id="refreshHost">Refresh dashboard</button> <button id="toggle">${session.accepting ? "Pause" : "Resume"}</button> <button id="end" class="danger">End session</button></div></div><h3>Queue</h3><div id="queue">${rows.length ? rows.map((r) => `<article><div><strong>${esc(Object.values(r.answers).join(" · "))}</strong><small>${esc(r.status)} · ${esc(r.ticket.slice(0, 8))}</small></div><select aria-label="Status for ${esc(Object.values(r.answers).join(" · ") || r.ticket.slice(0, 8))}" data-ticket="${esc(r.ticket)}"><option ${r.status === "waiting" ? "selected" : ""}>waiting</option><option ${r.status === "called" ? "selected" : ""}>called</option><option ${r.status === "completed" ? "selected" : ""}>completed</option></select></article>`).join("") : '<p class="muted">No registrations yet.</p>'}</div></div>`;
+    `<div class="card"><label>Session <select id="sessionSelect">${choices.map((item) => `<option value="${esc(item.choice)}" ${item.choice === selected.choice ? "selected" : ""}>${esc(item.name)}${item.legacy ? " (legacy)" : ""}</option>`).join("")}</select></label> ${migrationNeeded ? "<p>Offline migration required for multiple sessions. The legacy session remains available.</p>" : '<button id="createSession">Create session</button>'}<p>Visitor listener origin (check address and port): <input id="visitorOrigin" type="url" value="${esc(visitorUrl.origin)}" aria-label="Visitor listener origin"></p><p>Visitor link: <a id="visitorLink" href="${esc(visitorUrl.href)}">${esc(visitorUrl.href)}</a></p></div><div class="stats"><div><b>${rows.length}</b><span>Registrations</span></div><div><b>${rows.filter((r) => r.status === "waiting").length}</b><span>Waiting</span></div><div><b>${rows.filter((r) => r.status === "completed").length}</b><span>Completed</span></div></div><div class="card"><div class="bar"><div><h2>${esc(session.name)}</h2><p class="muted">${session.accepting ? "Accepting registrations" : "Registration paused"} · Expires ${esc(new Date(session.expires * 1000).toLocaleString())}</p></div><div><button id="refreshHost">Refresh dashboard</button> <button id="toggle">${session.accepting ? "Pause" : "Resume"}</button> <button id="end" class="danger">End session</button></div></div><h3>Queue</h3><div id="queue">${rows.length ? rows.map((r) => `<article><div><strong>${esc(Object.values(r.answers).join(" · "))}</strong><small>${esc(r.status)} · ${esc(r.ticket.slice(0, 8))}</small></div><select aria-label="Status for ${esc(Object.values(r.answers).join(" · ") || r.ticket.slice(0, 8))}" data-ticket="${esc(r.ticket)}"><option ${r.status === "waiting" ? "selected" : ""}>waiting</option><option ${r.status === "called" ? "selected" : ""}>called</option><option ${r.status === "completed" ? "selected" : ""}>completed</option></select></article>`).join("") : '<p class="muted">No registrations yet.</p>'}</div></div>`;
+  $("#visitorOrigin").onchange = (event) => {
+    try {
+      const url = new URL(event.target.value);
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) throw Error();
+      visitorOrigin = url.origin;
+      if (!selected.legacy) url.searchParams.set("session", selected.id);
+      $("#visitorLink").href = url.href;
+      $("#visitorLink").textContent = url.href;
+      $("#notice").textContent = "";
+    } catch (_) { $("#visitorLink").removeAttribute("href"); $("#visitorLink").textContent = "Invalid visitor origin"; $("#notice").textContent = "Enter a valid visitor origin, including its port."; }
+  };
+  $("#sessionSelect").onchange = async (event) => {
+    selectedSessionId = event?.target?.value ?? $("#sessionSelect").value;
+    $("#hostContent").innerHTML = "<p>Loading session…</p>";
+    await host().catch(notify);
+  };
+  if (!migrationNeeded) $("#createSession").onclick = () => { hostViewGeneration++; setup(generation).catch(notify); };
   $("#refreshHost").onclick = () => host().catch(notify);
   $("#toggle").onclick = async () => {
     try {
-      await api("/api/session/accepting", {
+      await api(base + "/accepting", {
         method: "POST",
-        body: JSON.stringify({ accepting: !session.accepting }),
+        body: JSON.stringify({ accepting: !selected.accepting }),
       });
       await host();
     } catch (e) {
@@ -175,7 +223,8 @@ async function host() {
   $("#end").onclick = async () => {
     if (confirm("End this session and delete its registrations?")) {
       try {
-        await api("/api/session", { method: "DELETE" });
+        await api(base, { method: "DELETE" });
+        if (selectedSessionId === selected.choice) selectedSessionId = null;
         await host();
       } catch (e) {
         notify(e);
@@ -188,7 +237,7 @@ async function host() {
       const previous = el.dataset.previous;
       try {
         await api(
-          "/api/registrations/" +
+          (selected.legacy ? "/api/registrations/" : base + "/registrations/") +
             encodeURIComponent(el.dataset.ticket) +
             "/status",
           { method: "POST", body: JSON.stringify({ status: el.value }) },
@@ -201,14 +250,15 @@ async function host() {
     };
   });
 }
-async function setup(generation) {
+async function setup(generation, migrationNeeded = false) {
+  const view = hostViewGeneration;
   const templates = await api("/api/templates");
-  if (generation !== hostGeneration) return;
+  if (generation !== hostGeneration || view !== hostViewGeneration) return;
   const templateFields = (id) =>
     (templates.find((t) => t.id === id)?.fields || []).map((f) => ({ ...f, ...(f.options ? {options: [...f.options]} : {}) }));
   fields = templateFields(templates[0]?.id);
   $("#hostContent").innerHTML =
-    `<div class="card"><h2>Create a session</h2><form id="setup"><div class="grid"><label>Session name<input name="name" required maxlength="120" placeholder="e.g. Community open day"></label><label>Template<select name="template">${templates.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join("")}</select></label><label>Session lifetime<select name="database_hours"><option value="24">24 hours</option><option value="48">48 hours</option><option value="72">72 hours</option><option value="168">1 week</option><option value="336">2 weeks</option></select></label><label>Record lifetime<select name="record_hours"><option value="24">24 hours</option><option value="72" selected>72 hours</option><option value="168">1 week</option><option value="336">2 weeks</option><option value="504">3 weeks</option></select></label></div><h3>Registration form</h3><p class="muted">Add and arrange the information you need. Only collect what is necessary.</p><div id="fields"></div><button type="button" id="add">+ Add field</button><hr><button class="primary">Start session →</button></form></div>`;
+    `<div class="card"><h2>Create a session</h2>${migrationNeeded ? "<p>Offline migration required for multiple sessions; you can continue using a legacy session.</p>" : ""}<form id="setup"><div class="grid"><label>Session name<input name="name" required maxlength="120" placeholder="e.g. Community open day"></label><label>Template<select name="template">${templates.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join("")}</select></label><label>Session lifetime<select name="database_hours"><option value="24">24 hours</option><option value="48">48 hours</option><option value="72">72 hours</option><option value="168">1 week</option><option value="336">2 weeks</option></select></label><label>Record lifetime<select name="record_hours"><option value="24">24 hours</option><option value="72" selected>72 hours</option><option value="168">1 week</option><option value="336">2 weeks</option><option value="504">3 weeks</option></select></label></div><h3>Registration form</h3><p class="muted">Add and arrange the information you need. Only collect what is necessary.</p><div id="fields"></div><button type="button" id="add">+ Add field</button><hr><button class="primary">Start session →</button></form></div>`;
   const draw = () => {
     $("#fields").innerHTML = fields
       .map(
@@ -291,7 +341,9 @@ async function setup(generation) {
       d.database_hours = +d.database_hours;
       d.record_hours = +d.record_hours;
       d.fields = fields;
-      await api("/api/session", { method: "POST", body: JSON.stringify(d) });
+      const created = await api(migrationNeeded ? "/api/session" : "/api/sessions", { method: "POST", body: JSON.stringify(d) });
+      if (generation !== hostGeneration || view !== hostViewGeneration) return;
+      selectedSessionId = migrationNeeded ? "__legacy__" : created.id;
       await host();
     } catch (err) {
       notify(err);

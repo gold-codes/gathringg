@@ -5,6 +5,8 @@ from fastapi.responses import Response
 
 ROOT = Path(__file__).parent / 'static'
 TICKET = re.compile(r'/api/ticket/[A-Za-z0-9_-]{24}(?:/qr)?', re.ASCII)
+SESSION = re.compile(r'/api/sessions/[A-Za-z0-9_-]{32}', re.ASCII)
+SESSION_REGISTER = re.compile(r'/api/sessions/[A-Za-z0-9_-]{32}/register', re.ASCII)
 HOST = re.compile(r'(?:localhost|127\.0\.0\.1|testserver)(?::([0-9]{1,5}))?', re.ASCII)
 ASSETS = {
     '/': ('visitor.html', 'text/html'),
@@ -80,8 +82,8 @@ class VisitorGate:
             )
             return await response(scope, receive, send)
         allowed = (
-            method == 'GET' and (path == '/api/session' or TICKET.fullmatch(path))
-        ) or (method == 'POST' and path == '/api/register')
+            method == 'GET' and (path == '/api/session' or TICKET.fullmatch(path) or SESSION.fullmatch(path))
+        ) or (method == 'POST' and (path == '/api/register' or SESSION_REGISTER.fullmatch(path)))
         if not allowed:
             return await Response(status_code=404)(scope, receive, send)
         if self.authority:

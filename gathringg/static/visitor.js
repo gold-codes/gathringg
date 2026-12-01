@@ -5,7 +5,7 @@ async function api(path, options = {}) {
   const data = await r.json().catch(() => ({}));
   if (!r.ok)
     throw Error(
-      path === "/api/register" && r.status === 409 && data.detail === "Session changed"
+      (path === "/api/register" || /^\/api\/sessions\/[^/]+\/register$/.test(path)) && r.status === 409 && data.detail === "Session changed"
         ? VisitorShared.sessionChangedMessage
         : typeof data.detail === "string"
         ? data.detail
@@ -28,7 +28,9 @@ async function showTicket(ticket) {
 async function start() {
   const ticket = new URLSearchParams(location.search).get("ticket");
   if (ticket) return showTicket(ticket);
-  const session = await api("/api/session");
+  const sessionId = new URLSearchParams(location.search).get("session");
+  if (sessionId === "") throw Error("Invalid session link.");
+  const session = await api(sessionId ? "/api/sessions/" + encodeURIComponent(sessionId) : "/api/session");
   if (!session) {
     $("#card").textContent = "No active session.";
     return;
@@ -44,7 +46,7 @@ async function start() {
     e.preventDefault();
     const answers = VisitorShared.registrationAnswers(session, new FormData(e.target));
     try {
-      const result = await api("/api/register", {
+      const result = await api(sessionId ? "/api/sessions/" + encodeURIComponent(sessionId) + "/register" : "/api/register", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ answers }),

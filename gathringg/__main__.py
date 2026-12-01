@@ -28,6 +28,7 @@ def validate_visitor_bind(value, allow_insecure):
 
 
 async def serve(app, admin_port, visitor_port, visitor_bind='127.0.0.1'):
+    app.state.visitor_origin = f'http://{visitor_bind}:{visitor_port}'
     if visitor_bind != '127.0.0.1':
         from .visitor import VisitorGate
 

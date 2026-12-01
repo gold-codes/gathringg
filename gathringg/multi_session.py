@@ -1,0 +1,108 @@
+"""Session-scoped API, sharing the application's encryption and database lock."""
+import json
+import secrets
+from fastapi import Header, HTTPException
+
+
+def install(app, db, cipher, clock, synchronized, host, SessionInput, Answers, Accepting, Status, templates, template_fields, validate_fields, validate_answers, db_hours, record_hours):
+    def get(session_id, now=None):
+        if now is None:
+            now = clock()
+        row = db.execute('SELECT payload FROM sessions_v2 WHERE id=? AND expires>?', (session_id, now)).fetchone()
+        if not row:
+            raise HTTPException(404, 'Session not found')
+        return json.loads(cipher.decrypt(row[0]))
+
+    @app.get('/api/sessions')
+    @synchronized
+    def list_sessions(x_host_token: str = Header(None)):
+        host(x_host_token)
+        return [json.loads(cipher.decrypt(r[0])) for r in db.execute('SELECT payload FROM sessions_v2 WHERE expires>? ORDER BY rowid', (clock(),))]
+
+    @app.post('/api/sessions')
+    @synchronized
+    def create(data: SessionInput, x_host_token: str = Header(None)):
+        host(x_host_token)
+        if not data.name.strip() or data.template not in templates or data.database_hours not in db_hours or data.record_hours not in record_hours:
+            raise HTTPException(422, 'Invalid session')
+        fields = data.fields if data.fields is not None else template_fields(data.template)[:1]
+        validate_fields(fields)
+        now = clock()
+        value = {'id': secrets.token_urlsafe(24), 'name': data.name, 'template': data.template, 'fields': fields, 'created': now, 'expires': now + data.database_hours * 3600, 'record_hours': data.record_hours, 'accepting': True}
+        db.execute('INSERT INTO sessions_v2 VALUES (?,?,?)', (value['id'], value['expires'], cipher.encrypt(json.dumps(value).encode())))
+        db.commit()
+        return value
+
+    @app.get('/api/sessions/{session_id}')
+    @synchronized
+    def read(session_id: str):
+        return get(session_id)
+
+    @app.post('/api/sessions/{session_id}/accepting')
+    @synchronized
+    def accepting(session_id: str, data: Accepting, x_host_token: str = Header(None)):
+        host(x_host_token)
+        db.execute('BEGIN IMMEDIATE')
+        value = get(session_id)
+        value['accepting'] = data.accepting
+        db.execute('UPDATE sessions_v2 SET payload=? WHERE id=?', (cipher.encrypt(json.dumps(value).encode()), session_id))
+        db.commit()
+        return value
+
+    @app.delete('/api/sessions/{session_id}')
+    @synchronized
+    def delete(session_id: str, x_host_token: str = Header(None)):
+        host(x_host_token)
+        db.execute('BEGIN IMMEDIATE')
+        get(session_id)
+        db.execute('DELETE FROM tickets_v2 WHERE session_id=?', (session_id,))
+        db.execute('DELETE FROM sessions_v2 WHERE id=?', (session_id,))
+        db.commit()
+        return {'ok': True}
+
+    @app.post('/api/sessions/{session_id}/register')
+    @synchronized
+    def register(session_id: str, data: Answers):
+        db.execute('BEGIN IMMEDIATE')
+        now = clock()
+        value = get(session_id, now)
+        if not value['accepting']:
+            raise HTTPException(409, 'Registration is closed')
+        answers = dict(data.answers)
+        marker_key = '__gathringg_session_precondition__'
+        marker_present = marker_key in answers
+        marker = answers.pop(marker_key, None)
+        if marker_present and marker != {'name': value['name'], 'created': value['created'], 'id': value['id']}:
+            raise HTTPException(409, 'Session changed')
+        validate_answers(value['fields'], answers)
+        ticket = secrets.token_urlsafe(18)
+        db.execute('INSERT INTO tickets_v2 (session_id,ticket,created,expires,status,payload) VALUES (?,?,?,?,?,?)', (session_id, ticket, now, now + value['record_hours'] * 3600, 'waiting', cipher.encrypt(json.dumps(answers).encode())))
+        db.commit()
+        return {'ticket': ticket}
+
+    @app.get('/api/sessions/{session_id}/registrations')
+    @synchronized
+    def registrations(session_id: str, x_host_token: str = Header(None)):
+        host(x_host_token)
+        db.execute('BEGIN')
+        now = clock()
+        get(session_id, now)
+        rows = db.execute('SELECT ticket,created,expires,status,payload FROM tickets_v2 WHERE session_id=? AND expires>? ORDER BY created,seq', (session_id, now))
+        result = [{'ticket': r[0], 'created': r[1], 'expires': r[2], 'status': r[3], 'answers': json.loads(cipher.decrypt(r[4]))} for r in rows]
+        db.commit()
+        return result
+
+    @app.post('/api/sessions/{session_id}/registrations/{ticket}/status')
+    @synchronized
+    def status(session_id: str, ticket: str, data: Status, x_host_token: str = Header(None)):
+        host(x_host_token)
+        if data.status not in ('waiting', 'called', 'completed'):
+            raise HTTPException(422, 'Invalid status')
+        db.execute('BEGIN IMMEDIATE')
+        now = clock()
+        get(session_id, now)
+        changed = db.execute('UPDATE tickets_v2 SET status=? WHERE session_id=? AND ticket=? AND expires>?', (data.status, session_id, ticket, now)).rowcount
+        if not changed:
+            raise HTTPException(404, 'Ticket not found')
+        db.commit()
+        return {'status': data.status}
