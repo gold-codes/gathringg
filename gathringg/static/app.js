@@ -185,12 +185,50 @@ async function host() {
   const base = selected.legacy ? "/api/session" : "/api/sessions/" + encodeURIComponent(selected.id);
   const rows = await api(selected.legacy ? "/api/registrations" : base + "/registrations");
   if (generation !== hostGeneration || view !== hostViewGeneration) return;
+  let desks = null, deskMessage = "";
+  if (!selected.legacy) {
+    try {
+      const result = await api(base + "/desks");
+      if (!Array.isArray(result)) throw Error("Invalid desks response");
+      desks = result;
+    } catch (error) {
+      if (generation !== hostGeneration || view !== hostViewGeneration) return;
+      deskMessage = error.status === 409 ? "Service desks require a database upgrade." : "Service desks unavailable: " + error.message;
+    }
+  }
+  if (generation !== hostGeneration || view !== hostViewGeneration) return;
   const config = await api("/api/host/visitor-config");
   if (generation !== hostGeneration || view !== hostViewGeneration) return;
   const visitorUrl = new URL("/", visitorOrigin || config.origin);
   if (!selected.legacy) visitorUrl.searchParams.set("session", selected.id);
+  const statusOptions = r => {
+    const transitions = {waiting: ["called"], called: ["waiting", "in_service"], in_service: ["completed"], completed: []};
+    const statuses = selected.legacy ? ["waiting", "called", "completed"] : ["waiting", "called", "in_service", "completed"];
+    return statuses.map(status => `<option ${desks !== null && status !== r.status && !(transitions[r.status] || []).includes(status) ? "disabled" : ""} ${r.status === status ? "selected" : ""}>${status}</option>`).join("");
+  };
+  const deskPanel = selected.legacy ? "" : desks === null ? `<div><p>${esc(deskMessage)}</p></div>` : `<section id="desks"><h3>Service desks</h3><form id="createDesk"><label>Desk name <input name="name" maxlength="120" required></label><button>Create desk</button></form>${desks.map(d => `<article><form data-desk-rename="${esc(d.id)}"><label>Desk name <input name="name" value="${esc(d.name)}" maxlength="120" required></label><button>Rename</button></form><span>${d.enabled ? "Enabled" : "Disabled"} · Waiting: ${rows.filter(r => r.desk_id === d.id && r.status === "waiting").length} · Called: ${rows.filter(r => r.desk_id === d.id && r.status === "called").length} · In service: ${rows.filter(r => r.desk_id === d.id && r.status === "in_service").length} · Completed: ${rows.filter(r => r.desk_id === d.id && r.status === "completed").length}</span> <button type="button" data-desk-toggle="${esc(d.id)}">${d.enabled ? "Disable" : "Enable"}</button> <button type="button" data-desk-next="${esc(d.id)}" ${d.enabled ? "" : "disabled"}>Call next</button></article>`).join("") || '<p class="muted">No desks yet.</p>'}</section>`;
+  const assignment = r => desks === null ? "" : `<form data-assignment="${esc(r.ticket)}"><label>Desk for ${esc(Object.values(r.answers).join(" · ") || r.ticket.slice(0, 8))} <select name="desk_id" required><option value="">Choose a desk</option>${desks.filter(d => d.enabled || d.id === r.desk_id).map(d => `<option value="${esc(d.id)}" ${d.id === r.desk_id ? "selected" : ""}>${esc(d.name)}${d.enabled ? "" : " (disabled)"}</option>`).join("")}</select></label> <label>Priority <input type="number" name="priority" step="1" value="${esc(r.priority ?? 0)}" required></label> <button>Assign / transfer</button></form>`;
   $("#hostContent").innerHTML =
-    `<div class="card"><label>Session <select id="sessionSelect">${choices.map((item) => `<option value="${esc(item.choice)}" ${item.choice === selected.choice ? "selected" : ""}>${esc(item.name)}${item.legacy ? " (legacy)" : ""}</option>`).join("")}</select></label> ${migrationNeeded ? "<p>Offline migration required for multiple sessions. The legacy session remains available.</p>" : '<button id="createSession">Create session</button>'}<p>Visitor listener origin (check address and port): <input id="visitorOrigin" type="url" value="${esc(visitorUrl.origin)}" aria-label="Visitor listener origin"></p><p>Visitor link: <a id="visitorLink" href="${esc(visitorUrl.href)}">${esc(visitorUrl.href)}</a></p></div><div class="stats"><div><b>${rows.length}</b><span>Registrations</span></div><div><b>${rows.filter((r) => r.status === "waiting").length}</b><span>Waiting</span></div><div><b>${rows.filter((r) => r.status === "completed").length}</b><span>Completed</span></div></div><div class="card"><div class="bar"><div><h2>${esc(session.name)}</h2><p class="muted">${session.accepting ? "Accepting registrations" : "Registration paused"} · Expires ${esc(new Date(session.expires * 1000).toLocaleString())}</p></div><div><button id="refreshHost">Refresh dashboard</button> <button id="toggle">${session.accepting ? "Pause" : "Resume"}</button> <button id="end" class="danger">End session</button></div></div><h3>Queue</h3><div id="queue">${rows.length ? rows.map((r) => `<article><div><strong>${esc(Object.values(r.answers).join(" · "))}</strong><small>${esc(r.status)} · ${esc(r.ticket.slice(0, 8))}</small></div><select aria-label="Status for ${esc(Object.values(r.answers).join(" · ") || r.ticket.slice(0, 8))}" data-ticket="${esc(r.ticket)}"><option ${r.status === "waiting" ? "selected" : ""}>waiting</option><option ${r.status === "called" ? "selected" : ""}>called</option><option ${r.status === "completed" ? "selected" : ""}>completed</option></select></article>`).join("") : '<p class="muted">No registrations yet.</p>'}</div></div>`;
+    `<div class="card"><label>Session <select id="sessionSelect">${choices.map((item) => `<option value="${esc(item.choice)}" ${item.choice === selected.choice ? "selected" : ""}>${esc(item.name)}${item.legacy ? " (legacy)" : ""}</option>`).join("")}</select></label> ${migrationNeeded ? "<p>Offline migration required for multiple sessions. The legacy session remains available.</p>" : '<button id="createSession">Create session</button>'}<p>Visitor listener origin (check address and port): <input id="visitorOrigin" type="url" value="${esc(visitorUrl.origin)}" aria-label="Visitor listener origin"></p><p>Visitor link: <a id="visitorLink" href="${esc(visitorUrl.href)}">${esc(visitorUrl.href)}</a></p></div><div class="stats"><div><b>${rows.length}</b><span>Registrations</span></div><div><b>${rows.filter((r) => r.status === "waiting").length}</b><span>Waiting</span></div><div><b>${rows.filter((r) => r.status === "completed").length}</b><span>Completed</span></div></div><div class="card"><div class="bar"><div><h2>${esc(session.name)}</h2><p class="muted">${session.accepting ? "Accepting registrations" : "Registration paused"} · Expires ${esc(new Date(session.expires * 1000).toLocaleString())}</p></div><div><button id="refreshHost">Refresh dashboard</button> <button id="toggle">${session.accepting ? "Pause" : "Resume"}</button> <button id="end" class="danger">End session</button></div></div>${deskPanel}<h3>Queue</h3><div id="queue">${rows.length ? rows.map((r) => `<article><div><strong>${esc(Object.values(r.answers).join(" · "))}</strong><small>${esc(r.status)} · ${esc(r.ticket.slice(0, 8))}</small></div>${assignment(r)}<select aria-label="Status for ${esc(Object.values(r.answers).join(" · ") || r.ticket.slice(0, 8))}" data-ticket="${esc(r.ticket)}">${statusOptions(r)}</select></article>`).join("") : '<p class="muted">No registrations yet.</p>'}</div></div>`;
+  const stillCurrent = () => generation === hostGeneration && view === hostViewGeneration && selectedSessionId === selected.choice;
+  const mutateDesk = async (path, method, body, focusKind, focusId) => {
+    try {
+      await api(path, {method, ...(body === undefined ? {} : {body: JSON.stringify(body)})});
+      if (!stillCurrent()) return;
+      await host();
+      if (generation !== hostGeneration || view + 1 !== hostViewGeneration || selectedSessionId !== selected.choice) return;
+      const target = focusKind === "create" ? $("#createDesk")?.querySelector("input") :
+        [...document.querySelectorAll(`[data-${focusKind}]`)].find(el => el.dataset[focusKind.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] === focusId);
+      (target?.matches?.("form") ? target.querySelector("button") : target)?.focus();
+    } catch (error) { if (stillCurrent()) notify(error); }
+  };
+  if (desks !== null) {
+    $("#createDesk").onsubmit = e => { e.preventDefault(); const name = new FormData(e.target).get("name").trim(); if (name) return mutateDesk(base + "/desks", "POST", {name}, "create"); };
+    document.querySelectorAll("[data-desk-rename]").forEach(el => el.onsubmit = e => { e.preventDefault(); const name = new FormData(el).get("name").trim(); if (name) return mutateDesk(base + "/desks/" + encodeURIComponent(el.dataset.deskRename), "PATCH", {name}, "desk-rename", el.dataset.deskRename); });
+    document.querySelectorAll("[data-desk-toggle]").forEach(el => el.onclick = () => { const d = desks.find(item => String(item.id) === el.dataset.deskToggle); if (d) return mutateDesk(base + "/desks/" + encodeURIComponent(d.id), "PATCH", {enabled: !d.enabled}, "desk-toggle", String(d.id)); });
+    document.querySelectorAll("[data-desk-next]").forEach(el => el.onclick = () => mutateDesk(base + "/desks/" + encodeURIComponent(el.dataset.deskNext) + "/call-next", "POST", undefined, "desk-next", el.dataset.deskNext));
+    document.querySelectorAll("[data-assignment]").forEach(el => el.onsubmit = e => { e.preventDefault(); const data = new FormData(el), deskId = data.get("desk_id"), rawPriority = data.get("priority"), priority = Number(rawPriority); if (!deskId) { notify(Error("Choose a desk.")); return; } if (rawPriority === null || !String(rawPriority).trim() || !Number.isSafeInteger(priority)) { notify(Error("Priority must be a whole number.")); return; } return mutateDesk(base + "/registrations/" + encodeURIComponent(el.dataset.assignment) + "/assignment", "POST", {desk_id: deskId, priority}, "assignment", el.dataset.assignment); });
+  }
   $("#visitorOrigin").onchange = (event) => {
     try {
       const url = new URL(event.target.value);
@@ -242,8 +280,9 @@ async function host() {
             "/status",
           { method: "POST", body: JSON.stringify({ status: el.value }) },
         );
-        await host();
+        if (stillCurrent()) await host();
       } catch (e) {
+        if (!stillCurrent()) return;
         el.value = previous;
         notify(e);
       }
@@ -373,7 +412,7 @@ setInterval(() => {
     !$("#host").hidden &&
     token &&
     $("#queue") &&
-    !$("#queue").contains(document.activeElement)
+    !$("#hostContent").contains(document.activeElement)
   )
     host().catch(notify);
   else if (!$("#visitor").hidden) {

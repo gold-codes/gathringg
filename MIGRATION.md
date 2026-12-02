@@ -1,4 +1,18 @@
-# Offline single-session migration
+# Offline migrations
+
+## Service-desk schema v2 to v3
+
+New databases initialize as v3. Existing v2 databases continue to work as v2 and are not upgraded automatically; service-desk requests require v3. Legacy databases remain in single-session mode. To upgrade legacy to v3, first perform the legacy-to-v2 migration below, then perform this separate v2-to-v3 step, with a new backup for each step.
+
+With all processes stopped and fenced as described below, run `python -m gathringg.migration DATABASE BACKUP --confirm-exclusive-ownership --to-v3` and enter the existing passphrase. BACKUP must be a new protected path. The backup verification, lock, ownership, Windows ACL and failure precautions below apply to both migrations. The v3 upgrade verifies the passphrase, adds empty routing tables and changes the schema marker in one transaction; it does not rewrite existing v2 tables or encrypted values. Check sessions and tickets before resuming service and retain the backup.
+
+In v3, hosts can create, rename, enable or disable session-scoped desks, assign or transfer active tickets with a priority, and call the next waiting ticket. Higher priority is called first, with ticket sequence breaking ties. An occupied desk cannot call another ticket, and a desk with active assignments cannot be disabled. Assignment or transfer to a different desk resets the ticket to waiting. The host can unassign via the assignment API; unassigning an assigned ticket also resets it to waiting. Assigned visitor tickets show the desk and, while waiting, their position in that desk's queue. Registration is not automatically routed: tickets remain unassigned until a host assigns them. Desks cannot be deleted individually by the supplied API.
+
+Desk names are encrypted; `desks_v3` uses `(session_id, id)` as its primary key, while `assignments_v3` uses a globally unique ticket key and indexes `(session_id, desk_id)`. The database checks that names are BLOBs, not valid ciphertext, and does not enforce foreign keys or cascading deletes. Application routes validate relationships and explicitly remove related routing records when sessions are deleted or records expire; direct database edits bypass those protections.
+
+To roll back, follow the restore procedure below using the v2 backup and a v2-compatible application. Changes since the backup, including registrations and routing data, will be lost. Never open v3 with an older application.
+
+## Offline single-session to v2 migration
 
 Migration is optional. An intact legacy database continues to run in legacy single-session mode; multi-session endpoints return 503 until migration. Never run old and new application versions simultaneously or allow either to open the database during maintenance. SQLite locks protect the cutover transaction only; they do **not** prevent an old process from opening the database afterwards. The operator must enforce exclusive ownership, stop service managers and automatic restarts, and prevent access from other machines before proceeding. Do not use this procedure on an actively used database.
 
@@ -12,4 +26,4 @@ An existing session ID is preserved only if it consists of exactly 32 ASCII lett
 
 ## Rollback / restore
 
-Stop and fence **all** application processes again. A rollback discards every change made since the backup, including registrations; decide how to handle those records before restoring. Preserve the current database separately for investigation. With no database connections open, restore the validated backup to the original database path (including handling any SQLite `-wal` and `-shm` sidecars: do not mix sidecars from the newer database with the restored backup). Restore using SQLite's backup API or a verified offline copy of the backup file, then run `PRAGMA integrity_check` on the restored database. Start only the legacy version if reverting, or the new version in legacy single-session mode. Never switch versions against a live database.
+Stop and fence **all** application processes again. A rollback discards every change made since the backup, including registrations; decide how to handle those records before restoring. Preserve the current database separately for investigation. With no database connections open, restore the validated backup to the original database path (including handling any SQLite `-wal` and `-shm` sidecars: do not mix sidecars from the newer database with the restored backup). Restore using SQLite's backup API or a verified offline copy of the backup file, then run `PRAGMA integrity_check` on the restored database. For a legacy backup, start only a legacy-compatible version; for a v2 backup, start only a v2-compatible version. Never switch versions against a live database.

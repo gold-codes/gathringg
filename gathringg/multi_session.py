@@ -4,7 +4,7 @@ import secrets
 from fastapi import Header, HTTPException
 
 
-def install(app, db, cipher, clock, synchronized, host, SessionInput, Answers, Accepting, Status, templates, template_fields, validate_fields, validate_answers, db_hours, record_hours):
+def install(app, db, cipher, clock, synchronized, host, SessionInput, Answers, Accepting, Status, templates, template_fields, validate_fields, validate_answers, db_hours, record_hours, has_desks=False):
     def get(session_id, now=None):
         if now is None:
             now = clock()
@@ -55,6 +55,9 @@ def install(app, db, cipher, clock, synchronized, host, SessionInput, Answers, A
         host(x_host_token)
         db.execute('BEGIN IMMEDIATE')
         get(session_id)
+        if has_desks:
+            db.execute('DELETE FROM assignments_v3 WHERE session_id=?', (session_id,))
+            db.execute('DELETE FROM desks_v3 WHERE session_id=?', (session_id,))
         db.execute('DELETE FROM tickets_v2 WHERE session_id=?', (session_id,))
         db.execute('DELETE FROM sessions_v2 WHERE id=?', (session_id,))
         db.commit()
@@ -87,8 +90,12 @@ def install(app, db, cipher, clock, synchronized, host, SessionInput, Answers, A
         db.execute('BEGIN')
         now = clock()
         get(session_id, now)
-        rows = db.execute('SELECT ticket,created,expires,status,payload FROM tickets_v2 WHERE session_id=? AND expires>? ORDER BY created,seq', (session_id, now))
-        result = [{'ticket': r[0], 'created': r[1], 'expires': r[2], 'status': r[3], 'answers': json.loads(cipher.decrypt(r[4]))} for r in rows]
+        if has_desks:
+            rows = db.execute('SELECT t.ticket,t.created,t.expires,t.status,t.payload,a.desk_id,a.priority,d.name FROM tickets_v2 t LEFT JOIN assignments_v3 a ON a.ticket=t.ticket AND a.session_id=t.session_id LEFT JOIN desks_v3 d ON d.session_id=a.session_id AND d.id=a.desk_id WHERE t.session_id=? AND t.expires>? ORDER BY t.created,t.seq', (session_id, now))
+            result = [{'ticket': r[0], 'created': r[1], 'expires': r[2], 'status': r[3], 'answers': json.loads(cipher.decrypt(r[4])), 'desk_id': r[5], 'priority': r[6], 'desk_name': cipher.decrypt(r[7]).decode() if r[7] is not None else None} for r in rows]
+        else:
+            rows = db.execute('SELECT ticket,created,expires,status,payload FROM tickets_v2 WHERE session_id=? AND expires>? ORDER BY created,seq', (session_id, now))
+            result = [{'ticket': r[0], 'created': r[1], 'expires': r[2], 'status': r[3], 'answers': json.loads(cipher.decrypt(r[4]))} for r in rows]
         db.commit()
         return result
 
@@ -96,11 +103,27 @@ def install(app, db, cipher, clock, synchronized, host, SessionInput, Answers, A
     @synchronized
     def status(session_id: str, ticket: str, data: Status, x_host_token: str = Header(None)):
         host(x_host_token)
-        if data.status not in ('waiting', 'called', 'completed'):
+        if data.status not in ('waiting', 'called', 'in_service', 'completed'):
             raise HTTPException(422, 'Invalid status')
         db.execute('BEGIN IMMEDIATE')
         now = clock()
         get(session_id, now)
+        row = db.execute('SELECT status FROM tickets_v2 WHERE session_id=? AND ticket=? AND expires>?', (session_id, ticket, now)).fetchone()
+        if not row:
+            raise HTTPException(404, 'Ticket not found')
+        assignment = db.execute('SELECT desk_id FROM assignments_v3 WHERE session_id=? AND ticket=?', (session_id, ticket)).fetchone() if has_desks else None
+        if has_desks:
+            transitions = {'waiting': {'called'}, 'called': {'waiting', 'in_service'}, 'in_service': {'completed'}, 'completed': set()}
+            if data.status != row[0] and data.status not in transitions.get(row[0], set()):
+                raise HTTPException(409, 'Invalid status transition')
+            if assignment and data.status in ('called', 'in_service') and db.execute("SELECT 1 FROM tickets_v2 t JOIN assignments_v3 a ON a.ticket=t.ticket AND a.session_id=t.session_id WHERE t.session_id=? AND a.desk_id=? AND t.ticket<>? AND t.expires>? AND t.status IN ('called','in_service') LIMIT 1", (session_id, assignment[0], ticket, now)).fetchone():
+                raise HTTPException(409, 'Desk is busy')
+            if assignment and row[0] == 'waiting' and data.status == 'called':
+                first = db.execute("SELECT t.ticket FROM tickets_v2 t JOIN assignments_v3 a ON a.ticket=t.ticket AND a.session_id=t.session_id WHERE t.session_id=? AND a.desk_id=? AND t.expires>? AND t.status='waiting' ORDER BY a.priority DESC,t.seq ASC LIMIT 1", (session_id, assignment[0], now)).fetchone()
+                if not first or first[0] != ticket:
+                    raise HTTPException(409, 'Another ticket is next')
+        elif data.status == 'in_service':
+            raise HTTPException(422, 'Invalid status')
         changed = db.execute('UPDATE tickets_v2 SET status=? WHERE session_id=? AND ticket=? AND expires>?', (data.status, session_id, ticket, now)).rowcount
         if not changed:
             raise HTTPException(404, 'Ticket not found')

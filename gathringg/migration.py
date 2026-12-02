@@ -14,6 +14,13 @@ from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 
+def create_v3_tables(db):
+    """Add routing storage inside the caller's transaction."""
+    db.execute('CREATE TABLE desks_v3 (session_id TEXT NOT NULL, id TEXT NOT NULL, name BLOB NOT NULL CHECK(typeof(name) = \'blob\'), enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)), PRIMARY KEY (session_id, id))')
+    db.execute('CREATE TABLE assignments_v3 (ticket TEXT NOT NULL PRIMARY KEY, session_id TEXT NOT NULL, desk_id TEXT NOT NULL, priority INTEGER NOT NULL CHECK(typeof(priority) = \'integer\'))')
+    db.execute('CREATE INDEX assignments_v3_desk ON assignments_v3(session_id, desk_id)')
+
+
 def _verify_backup(source, backup):
     """Compare the locked source with its backup, including hidden rowids."""
     if source.execute('PRAGMA user_version').fetchone() != backup.execute('PRAGMA user_version').fetchone():
@@ -41,7 +48,7 @@ def _abort_locked_backup(status, remaining, total):
         raise sqlite3.OperationalError('Database locked during backup')
 
 
-def migrate(database, backup, passphrase, *, ownership_confirmed=False):
+def migrate(database, backup, passphrase, *, ownership_confirmed=False, to_v3=False):
     if ownership_confirmed is not True:
         raise ValueError('Exclusive application ownership must be explicitly confirmed')
     source, target = Path(database).resolve(), Path(backup).resolve()
@@ -70,6 +77,24 @@ def migrate(database, backup, passphrase, *, ownership_confirmed=False):
                 with sqlite3.connect(target) as copy:
                     _verify_backup(db, copy)
                 names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+                if to_v3:
+                    required = {'meta', 'registrations', 'sessions_v2', 'tickets_v2', 'gathringg_schema'}
+                    if not required <= names or {'desks_v3', 'assignments_v3'} & names or db.execute('SELECT version FROM gathringg_schema').fetchall() != [(2,)]:
+                        raise ValueError('Not a complete unmigrated v2 database')
+                    salt = db.execute("SELECT value FROM meta WHERE key='salt'").fetchone()
+                    check = db.execute("SELECT value FROM meta WHERE key='check'").fetchone()
+                    if not salt or not check:
+                        raise ValueError('Missing encryption metadata')
+                    try:
+                        cipher = Fernet(base64.urlsafe_b64encode(Scrypt(salt=salt[0], length=32, n=2**14, r=8, p=1).derive(passphrase.encode())))
+                        if cipher.decrypt(check[0]) != b'gathringg':
+                            raise ValueError('Invalid key check')
+                    except Exception as exc:
+                        raise ValueError('Invalid passphrase or encryption metadata') from exc
+                    create_v3_tables(db)
+                    db.execute('UPDATE gathringg_schema SET version=3')
+                    db.commit()
+                    return
                 if names != {'meta', 'registrations'}:
                     raise ValueError('Not an unmigrated legacy database')
                 salt = db.execute("SELECT value FROM meta WHERE key='salt'").fetchone()
@@ -118,15 +143,20 @@ def migrate(database, backup, passphrase, *, ownership_confirmed=False):
         raise
 
 
+def migrate_v2_to_v3(database, backup, passphrase, *, ownership_confirmed=False):
+    return migrate(database, backup, passphrase, ownership_confirmed=ownership_confirmed, to_v3=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('database')
     parser.add_argument('backup', help='new backup file; must not exist')
     parser.add_argument('--confirm-exclusive-ownership', action='store_true', help='all old and new app processes are stopped and will remain stopped')
+    parser.add_argument('--to-v3', action='store_true', help='upgrade a v2 database to v3 instead of legacy to v2')
     args = parser.parse_args()
     if not args.confirm_exclusive_ownership:
         parser.error('explicit --confirm-exclusive-ownership is required')
-    migrate(args.database, args.backup, getpass.getpass('Database passphrase: '), ownership_confirmed=True)
+    migrate(args.database, args.backup, getpass.getpass('Database passphrase: '), ownership_confirmed=True, to_v3=args.to_v3)
     print('Migration complete. Keep the backup until the migrated data is verified.')
 
 

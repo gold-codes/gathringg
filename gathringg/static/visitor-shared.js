@@ -32,8 +32,16 @@ const VisitorShared = (() => {
   }
   function ticket(ticket, status, shell) {
     const position = status.position ? ' · Position ' + esc(status.position) : '';
-    const content = `${esc(status.status)}${position}`;
-    return `<h2>Your ticket</h2><p>Keep this page or QR code to check your status.</p><img class="qr" alt="Ticket QR code" src="/api/ticket/${encodeURIComponent(ticket)}/qr"><p class="ticket">${esc(ticket)}</p>${shell === 'host' ? `<div class="status">${content}</div>` : `<p>${content}</p>`}<button id="refresh">Refresh status</button>`;
+    const desk = status.desk_name ? esc(status.desk_name) : '';
+    const instructions = {
+      waiting: 'Please wait until you are called.',
+      called: desk ? `Please proceed to ${desk}.` : 'Please proceed as directed by staff.',
+      in_service: 'Your service is in progress.',
+      completed: 'Your visit is complete.',
+    };
+    const instruction = Object.hasOwn(instructions, status.status) ? instructions[status.status] : '';
+    const content = `${esc(status.status)}${position}${desk ? ` · Desk: ${desk}` : ''}`;
+    return `<h2>Your ticket</h2><p>Keep this page or QR code to check your status.</p><img class="qr" alt="Ticket QR code" src="/api/ticket/${encodeURIComponent(ticket)}/qr"><p class="ticket">${esc(ticket)}</p>${shell === 'host' ? `<div class="status">${content}</div>` : `<p>${content}</p>`}${instruction ? `<p>${instruction}</p>` : ''}<button id="refresh">Refresh status</button>`;
   }
   const sessionChangedMessage = 'The session has changed. Copy your answers before you refresh to load the current form; your answers will be lost when you refresh.';
   return { registration, answers, registrationAnswers, ticket, sessionChangedMessage };

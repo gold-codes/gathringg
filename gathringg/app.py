@@ -157,8 +157,12 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
             versions = db.execute('SELECT version FROM gathringg_schema').fetchall()
         except sqlite3.DatabaseError as exc:
             raise ValueError('Invalid database schema marker') from exc
-        if versions != [(2,)]:
+        if versions not in ([(2,)], [(3,)]):
             raise ValueError('Invalid database schema marker')
+        if versions == [(3,)] and not {'desks_v3', 'assignments_v3'} <= names:
+            raise RuntimeError('Incomplete v3 database schema; offline repair required')
+        if versions == [(2,)] and {'desks_v3', 'assignments_v3'} & names:
+            raise RuntimeError('Incomplete v3 database schema; offline repair required')
     db.execute('PRAGMA secure_delete=ON')
     db.executescript(
         'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB); CREATE TABLE IF NOT EXISTS registrations (ticket TEXT PRIMARY KEY, created REAL, expires REAL, status TEXT, payload BLOB);'
@@ -190,9 +194,12 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
         CREATE INDEX IF NOT EXISTS tickets_v2_session ON tickets_v2(session_id, seq);
     ''')
     if not names:
+        from .migration import create_v3_tables
+        create_v3_tables(db)
         db.execute('CREATE TABLE gathringg_schema (version INTEGER NOT NULL)')
-        db.execute('INSERT INTO gathringg_schema VALUES (2)')
+        db.execute('INSERT INTO gathringg_schema VALUES (3)')
         db.commit()
+    has_desks = not legacy and bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desks_v3'").fetchone())
     lock = threading.RLock()
 
     def synchronized(fn):
@@ -257,6 +264,9 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
             s = None
         db.execute('DELETE FROM registrations WHERE expires <= ?', (now,))
         if not legacy:
+            if has_desks:
+                db.execute('DELETE FROM assignments_v3 WHERE EXISTS (SELECT 1 FROM tickets_v2 t WHERE t.ticket=assignments_v3.ticket AND t.session_id=assignments_v3.session_id AND (t.expires<=? OR t.session_id IN (SELECT id FROM sessions_v2 WHERE expires<=?))) OR session_id IN (SELECT id FROM sessions_v2 WHERE expires<=?)', (now, now, now))
+                db.execute('DELETE FROM desks_v3 WHERE session_id IN (SELECT id FROM sessions_v2 WHERE expires<=?)', (now,))
             db.execute('DELETE FROM tickets_v2 WHERE expires<=? OR session_id IN (SELECT id FROM sessions_v2 WHERE expires<=?)', (now, now))
             db.execute('DELETE FROM sessions_v2 WHERE expires<=?', (now,))
         db.commit()
@@ -454,8 +464,12 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
             (ticket, now, now),
         ).fetchone()
         if scoped:
+            assignment = db.execute('SELECT a.desk_id,a.priority,d.name FROM assignments_v3 a JOIN desks_v3 d ON d.session_id=a.session_id AND d.id=a.desk_id WHERE a.ticket=? AND a.session_id=?', (ticket, scoped[3])).fetchone() if has_desks else None
+            if assignment:
+                position = db.execute("SELECT COUNT(*) FROM tickets_v2 t JOIN assignments_v3 a ON a.ticket=t.ticket AND a.session_id=t.session_id WHERE t.session_id=? AND a.desk_id=? AND t.status='waiting' AND t.expires>? AND (a.priority>? OR (a.priority=? AND t.seq<=?))", (scoped[3], assignment[0], now, assignment[1], assignment[1], scoped[2])).fetchone()[0] if scoped[0] == 'waiting' else None
+                return {'status': scoped[0], 'position': position, 'desk_name': cipher.decrypt(assignment[2]).decode()}
             position = db.execute(
-                "SELECT COUNT(*) FROM tickets_v2 WHERE session_id=? AND status='waiting' AND expires>? AND (created<? OR (created=? AND seq<=?))",
+                ("SELECT COUNT(*) FROM tickets_v2 t WHERE t.session_id=? AND t.status='waiting' AND t.expires>? AND (t.created<? OR (t.created=? AND t.seq<=?))" + (" AND NOT EXISTS (SELECT 1 FROM assignments_v3 a WHERE a.session_id=t.session_id AND a.ticket=t.ticket)" if has_desks else "")),
                 (scoped[3], now, scoped[1], scoped[1], scoped[2]),
             ).fetchone()[0] if scoped[0] == 'waiting' else None
             return {'status': scoped[0], 'position': position}
@@ -524,7 +538,9 @@ def _create_app_initialized(db, passphrase, clock, ticket_origin):
     from .multi_session import install
     install(app, db, cipher, clock, synchronized, host, SessionInput, Answers,
             Accepting, Status, TEMPLATES, template_fields, validate_fields,
-            validate_answers, DB_HOURS, RECORD_HOURS)
+            validate_answers, DB_HOURS, RECORD_HOURS, has_desks)
+    from .service_desks import install as install_desks
+    install_desks(app, db, cipher, clock, synchronized, host)
     from .visitor import VisitorGate
 
     app.state.visitor_app = VisitorGate(app)
